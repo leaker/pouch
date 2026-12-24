@@ -252,6 +252,9 @@ pub fn run() {
                 .build()?;
 
             let edit = SubmenuBuilder::new(handle, "Edit")
+                .undo()
+                .redo()
+                .separator()
                 .cut()
                 .copy()
                 .paste()
