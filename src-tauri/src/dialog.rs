@@ -348,6 +348,8 @@ pub fn open_extra_window(
         .title(crate::LOADING_TITLE)
         .resizable(true)
         .devtools(true)
+        // Let pages receive drags — see `lib.rs::create_main_window_with_url`.
+        .disable_drag_drop_handler()
         .on_document_title_changed(|window, title| {
             if title.trim().is_empty() {
                 return;
@@ -463,6 +465,12 @@ pub fn open_extra_window(
                     "[new-window] titlebar accessory install failed for {label}: {e}"
                 );
             }
+        }
+        if let Err(e) = crate::drag_drop::use_webkit_drag_handling(&window) {
+            tracing::warn!(
+                target: "hook",
+                "[new-window] handing drag-and-drop to WebKit failed for {label}: {e}"
+            );
         }
     }
 

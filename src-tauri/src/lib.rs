@@ -31,6 +31,8 @@ pub mod bootstrap;
 pub mod cache_store;
 pub mod config;
 pub mod dialog;
+#[cfg(target_os = "macos")]
+mod drag_drop;
 pub mod hook;
 pub mod http_fetcher;
 pub mod inject;
@@ -727,6 +729,10 @@ fn create_main_window_with_url(
         // flag in Cargo.toml so the underlying `open_devtools` symbol
         // is compiled in for release as well.
         .devtools(true)
+        // Tauri's own drag-drop handler is on by default and claims every
+        // drag, so pages never see `dragenter` / `drop` and file inputs
+        // ignore dropped files. Pouch doesn't use its events.
+        .disable_drag_drop_handler()
         // Native bridge from WKWebView/WebView2's title KVO to the
         // Tauri window title. Fires on initial load AND on every
         // SPA-style `document.title = ...` mutation, so we don't need
@@ -851,6 +857,14 @@ fn create_main_window_with_url(
                 e
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Err(e) = drag_drop::use_webkit_drag_handling(&main_window) {
+        tracing::warn!(
+            target: "hook",
+            "[startup] handing drag-and-drop to WebKit failed: {e}"
+        );
     }
 
     // Cross-platform: attach the resize/move debounced state-saver so any
