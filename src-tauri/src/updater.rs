@@ -482,7 +482,7 @@ async fn prompt_and_install(app: &AppHandle, update: tauri_plugin_updater::Updat
                 // process before we tear down — exiting too quickly can
                 // race the spawn on slow machines.
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                std::process::exit(0);
+                app.exit(0);
             }
             Err(e) => {
                 warn!(

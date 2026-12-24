@@ -37,7 +37,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Imp, Sel};
+use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplicationPresentationOptions, NSAutoresizingMaskOptions, NSButton, NSControlSize, NSImage,
@@ -370,14 +370,13 @@ fn hide_toolbar_in_fullscreen(window: &NSWindow) {
         return;
     };
     let delegate: &AnyObject = (*delegate).as_ref();
-    let method = delegate
-        .class()
-        .instance_method(sel!(window:willUseFullScreenPresentationOptions:));
-    if let Some(method) = method {
-        // SAFETY: the function has the signature of the protocol's method.
-        unsafe {
-            method.set_implementation(std::mem::transmute::<*const (), Imp>(options as *const ()))
-        };
+    // SAFETY: the function has the signature of the protocol's method.
+    unsafe {
+        crate::objc::replace_method(
+            delegate.class(),
+            sel!(window:willUseFullScreenPresentationOptions:),
+            options as *const (),
+        );
     }
 }
 
@@ -532,6 +531,16 @@ pub fn set_loading(label: &str, loading: bool) {
             }
         }
     });
+}
+
+/// Show `text` under the title of every window; an empty one takes it away.
+pub(crate) fn set_subtitle(app: &AppHandle, text: &str) {
+    let text = NSString::from_str(text);
+    for window in app.webview_windows().values() {
+        if let Ok(window) = crate::window::ns_window(window) {
+            window.setSubtitle(&text);
+        }
+    }
 }
 
 /// Open or close `window`'s inspector: for its titlebar button, F12 and the

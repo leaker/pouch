@@ -14,6 +14,8 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSApplication, NSWindow};
 #[cfg(target_os = "macos")]
 use objc2_foundation::MainThreadMarker;
+#[cfg(target_os = "macos")]
+use objc2_web_kit::WKWebView;
 use tauri::webview::{NewWindowFeatures, NewWindowResponse, PageLoadEvent, PageLoadPayload};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 use url::Url;
@@ -193,6 +195,29 @@ pub(crate) fn ns_window(window: &WebviewWindow) -> tauri::Result<Retained<NSWind
     let window = window.ns_window()?.cast();
     // SAFETY: Tauri returns the live NSWindow of its window.
     unsafe { Retained::retain(window) }.ok_or(tauri::Error::WindowNotFound)
+}
+
+/// What `view` was to show is a download. Close its window if it has shown
+/// nothing so far, as browsers do, unless there is no other.
+#[cfg(target_os = "macos")]
+pub(crate) fn close_if_empty(app: &AppHandle, view: &WKWebView) {
+    // SAFETY: plain getters of live objects.
+    let has_page = unsafe { view.backForwardList().currentItem() }.is_some();
+    let windows = app.webview_windows();
+    let window = view.window().and_then(|ns_window| {
+        let mut windows = windows.values();
+        windows.find(|window| self::ns_window(window).is_ok_and(|window| window == ns_window))
+    });
+    let is_waiting = |window: &&WebviewWindow| window.title().is_ok_and(|t| t == LOADING_TITLE);
+    let Some(window) = window.filter(is_waiting).filter(|_| !has_page) else {
+        return;
+    };
+    if windows.len() == 1 {
+        set_title(window, FALLBACK_TITLE);
+        crate::titlebar::set_loading(window.label(), false);
+    } else if let Err(e) = window.close() {
+        tracing::warn!(target: "hook", "[window] {} stays open: {e}", window.label());
+    }
 }
 
 /// The titlebar buttons, and what wry leaves out of its web view.

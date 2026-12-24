@@ -17,36 +17,37 @@
 //!   wry's `WKWebView` subclass still overrides `draggingUpdated:` and answers
 //!   "copy" where WebKit answered "not here". AppKit then delivers the drop
 //!   anyway and WebKit loads the dropped file or link in place of the page.
+//! - **Downloads.** See [`crate::downloads`].
 //!
 //! All of it still applies to wry's dev branch as of December 2026. Windows
 //! needs none of this: WebView2 has its own dialogs, closes windows, and opens
 //! an unhandled drop in a new tab.
 
-use std::ffi::CStr;
 use std::sync::Once;
 
 use block2::Block;
-use objc2::ffi::class_addMethod;
-use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{class, sel, MainThreadOnly};
 use objc2_app_kit::NSTextField;
 use objc2_foundation::{ns_string, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::{WKFrameInfo, WKWebView};
-use tauri::WebviewWindow;
+use tauri::{Manager, WebviewWindow};
 
-use crate::alert;
+use crate::{alert, downloads, objc};
 
 /// Fill the gaps. Call it for every new window: the first call changes the
 /// classes, which later windows share.
 pub(crate) fn complete(window: &WebviewWindow) -> tauri::Result<()> {
     static FIRST_WINDOW: Once = Once::new();
-    window.with_webview(|webview| {
+    let app = window.app_handle().clone();
+    window.with_webview(move |webview| {
         FIRST_WINDOW.call_once(|| {
             // SAFETY: `inner()` is this window's live WKWebView, and Tauri
             // runs the closure on the main thread.
             let view = unsafe { &*webview.inner().cast::<WKWebView>() };
             complete_ui_delegate(view);
             use_webkit_drag_handling(view);
+            downloads::take_over(&app, view);
         });
     })
 }
@@ -62,25 +63,25 @@ fn complete_ui_delegate(view: &WKWebView) {
     // SAFETY: each function takes what WebKit passes to its selector, and the
     // type strings say the same.
     unsafe {
-        add_method(
+        objc::add_method(
             class,
             sel!(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:),
             run_alert as *const (),
             c"v@:@@@@?",
         );
-        add_method(
+        objc::add_method(
             class,
             sel!(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:),
             run_confirm as *const (),
             c"v@:@@@@?",
         );
-        add_method(
+        objc::add_method(
             class,
             sel!(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:),
             run_prompt as *const (),
             c"v@:@@@@@?",
         );
-        add_method(
+        objc::add_method(
             class,
             sel!(webViewDidClose:),
             did_close as *const (),
@@ -88,8 +89,8 @@ fn complete_ui_delegate(view: &WKWebView) {
         );
         // These two are not in the public protocol; WebKit has no other way to
         // ask for them.
-        add_method(class, sel!(_focusWebView:), focus as *const (), c"v@:@");
-        add_method(
+        objc::add_method(class, sel!(_focusWebView:), focus as *const (), c"v@:@");
+        objc::add_method(
             class,
             sel!(_webView:getWindowFrameWithCompletionHandler:),
             window_frame as *const (),
@@ -97,23 +98,6 @@ fn complete_ui_delegate(view: &WKWebView) {
         );
         // WebKit asks a delegate what it implements only when it is set.
         view.setUIDelegate(Some(&delegate));
-    }
-}
-
-/// Add a method unless `class` already has it.
-///
-/// # Safety
-///
-/// `function` must be an `extern "C-unwind"` function whose arguments are what
-/// `selector` is called with, and `types` must be its type encoding.
-unsafe fn add_method(class: &AnyClass, selector: Sel, function: *const (), types: &CStr) {
-    // SAFETY: a function pointer, as the caller promises.
-    let implementation = unsafe { std::mem::transmute::<*const (), Imp>(function) };
-    let class = std::ptr::from_ref(class).cast_mut();
-    // SAFETY: a registered class; the runtime does its own locking.
-    let added = unsafe { class_addMethod(class, selector, implementation, types.as_ptr()) };
-    if !added.as_bool() {
-        tracing::debug!(target: "hook", "[webkit] wry already implements {selector}");
     }
 }
 

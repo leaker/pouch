@@ -74,6 +74,8 @@ On launch Pouch reads `hook.conf.toml` and opens every URL listed in `startup_ur
 
 Press **F12** any time to open DevTools. On macOS, the right side of the title bar carries three shortcut buttons — reveal the Pouch data folder in Finder, reload from config (`Cmd+R`), toggle DevTools (`F12`) — and `Cmd+N` opens a "new window" prompt with a URL combobox that remembers recent destinations.
 
+Downloads go to your Downloads folder. On macOS the title bar shows how far they are, and a file is called `<name>.part` until it is complete.
+
 ### First run on Windows after upgrading from v2.0.x
 
 Starting with v2.1.0, Pouch stores its data in `%APPDATA%\Pouch\` instead of next to `pouch.exe`. On first launch after the upgrade, Pouch automatically moves your `hook.conf.toml`, `inject/`, and `overrides/` from the old portable location into `%APPDATA%\Pouch\`. The migration is one-shot — a marker file in the new directory prevents it from running again, so it's safe to keep upgrading.

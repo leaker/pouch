@@ -15,6 +15,8 @@ pub mod bootstrap;
 pub mod cache_store;
 mod config;
 pub mod dialog;
+#[cfg(target_os = "macos")]
+mod downloads;
 mod geometry;
 pub mod hook;
 pub mod http_fetcher;
@@ -22,6 +24,8 @@ pub mod inject;
 pub mod migrate;
 #[cfg(target_os = "macos")]
 mod mitm;
+#[cfg(target_os = "macos")]
+mod objc;
 #[cfg(target_os = "macos")]
 mod prompt;
 #[cfg(target_os = "macos")]
@@ -409,18 +413,28 @@ pub fn run() {
 
     match build_result {
         Ok(app) => app.run(|app, event| match event {
+            // Pouch ends with its last window.
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::WindowEvent {
+                event: tauri::WindowEvent::CloseRequested { api, .. },
+                ..
+            } => {
+                if app.webview_windows().len() == 1 && !downloads::may_stop("Quit") {
+                    api.prevent_close();
+                }
+            }
             // The last window was closed, or an update wants a restart. Tauri
             // does the latter itself once its event loop has ended. Otherwise
             // leave at once: the threads of the proxy (macOS) and of the
             // request handler (Windows) never end on their own.
             tauri::RunEvent::ExitRequested { code, .. } => {
-                app.state::<geometry::Memory>().save();
+                before_exit(app);
                 if code != Some(tauri::RESTART_EXIT_CODE) {
                     std::process::exit(code.unwrap_or(0));
                 }
             }
             // Cmd+Q comes straight here.
-            tauri::RunEvent::Exit => app.state::<geometry::Memory>().save(),
+            tauri::RunEvent::Exit => before_exit(app),
             _ => {}
         }),
         Err(e) => {
@@ -428,6 +442,13 @@ pub fn run() {
             std::process::exit(1);
         }
     }
+}
+
+/// Leave everything in order, whichever way Pouch ends.
+fn before_exit(app: &AppHandle) {
+    app.state::<geometry::Memory>().save();
+    #[cfg(target_os = "macos")]
+    downloads::discard();
 }
 
 /// The config file names no address that opens, so ask for one.
@@ -469,11 +490,14 @@ fn first_address(app: &AppHandle) -> Option<url::Url> {
 /// doesn't ship a window menu or titlebar accessory.
 #[cfg(target_os = "macos")]
 pub fn reload_from_config(app: &AppHandle) {
+    if !downloads::may_stop("Reload") {
+        return;
+    }
     tracing::info!(
         target: "hook",
         "[reload] restarting application to apply new config"
     );
-    app.state::<geometry::Memory>().save();
+    before_exit(app);
     app.restart();
 }
 
