@@ -38,11 +38,12 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{AnyObject, Imp, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSButton, NSControlSize, NSImage, NSLayoutAttribute, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSTitlebarAccessoryViewController, NSView, NSWindow,
+    NSApplicationPresentationOptions, NSAutoresizingMaskOptions, NSButton, NSControlSize, NSImage,
+    NSLayoutAttribute, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSTitlebarAccessoryViewController, NSToolbar, NSView, NSWindow, NSWindowToolbarStyle,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -249,6 +250,7 @@ unsafe fn install_on_ns_window(
     // Borrow the autoreleased NSWindow — do NOT take ownership; Tauri's
     // autorelease pool drains it after `setup` returns.
     let window: &NSWindow = unsafe { &*(ns_window_ptr as *mut NSWindow) };
+    add_toolbar(window, mtm);
 
     // One handler instance per window — held in `HANDLERS` for process
     // lifetime so target-action wiring stays valid.
@@ -329,6 +331,12 @@ unsafe fn install_on_ns_window(
         let alloc = NSTitlebarAccessoryViewController::alloc(mtm);
         msg_send![alloc, init]
     };
+    // AppKit makes the view as high as the titlebar.
+    for view in content.subviews() {
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinYMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
+        );
+    }
     accessory.setView(&content);
     accessory.setLayoutAttribute(NSLayoutAttribute::Right);
 
@@ -340,6 +348,57 @@ unsafe fn install_on_ns_window(
     // Safe: the selector exists on every macOS >= 10.10
     // (NSTitlebarAccessoryViewController landed in 10.10).
     let _: () = unsafe { msg_send![window, addTitlebarAccessoryViewController: &*accessory] };
+}
+
+/// Lay out the titlebar like that of a window with a toolbar. In a plain one,
+/// macOS 27 draws a long title underneath the buttons. Here the title ends
+/// before them, and a subtitle has a line of its own.
+fn add_toolbar(window: &NSWindow, mtm: MainThreadMarker) {
+    let before = window.frame();
+    let content = window.contentRectForFrameRect(before);
+
+    let toolbar = NSToolbar::new(mtm);
+    // It is empty, so its context menu has nothing to offer. macOS 14 does not
+    // know this setting yet.
+    if toolbar.respondsToSelector(sel!(setAllowsDisplayModeCustomization:)) {
+        toolbar.setAllowsDisplayModeCustomization(false);
+    }
+    window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+    window.setToolbar(Some(&toolbar));
+    hide_toolbar_in_fullscreen(window);
+
+    // AppKit has resized the window for it. The page keeps the size it was
+    // given, and the window its top left corner.
+    let mut frame = window.frameRectForContentRect(content);
+    frame.origin = NSPoint::new(before.origin.x, before.max().y - frame.size.height);
+    window.setFrame_display(frame, true);
+}
+
+/// A window with a toolbar keeps it in fullscreen, unless its delegate says
+/// otherwise. tao's delegate takes what AppKit proposes.
+fn hide_toolbar_in_fullscreen(window: &NSWindow) {
+    extern "C-unwind" fn options(
+        _: &AnyObject,
+        _: Sel,
+        _: Option<&NSWindow>,
+        proposed: NSApplicationPresentationOptions,
+    ) -> NSApplicationPresentationOptions {
+        proposed | NSApplicationPresentationOptions::AutoHideToolbar
+    }
+
+    let Some(delegate) = window.delegate() else {
+        return;
+    };
+    let delegate: &AnyObject = (*delegate).as_ref();
+    let method = delegate
+        .class()
+        .instance_method(sel!(window:willUseFullScreenPresentationOptions:));
+    if let Some(method) = method {
+        // SAFETY: the function has the signature of the protocol's method.
+        unsafe {
+            method.set_implementation(std::mem::transmute::<*const (), Imp>(options as *const ()))
+        };
+    }
 }
 
 /// Helper: build one image-only NSButton wired to `target`/`action`, place

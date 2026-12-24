@@ -21,8 +21,8 @@ const DEFAULT_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 960.0);
 const SMALLEST: f64 = 100.0;
 /// New windows open this far right of and below the one before.
 const STEP: f64 = 24.0;
-/// About the height of a title bar on both systems.
-const TITLE_BAR: f64 = 32.0;
+/// The height of a title bar on macOS; that on Windows is a little less.
+const TITLE_BAR: f64 = 40.0;
 /// This much of a title bar is enough to drag the window by it.
 const GRIP: f64 = 100.0;
 /// How long a window has to stay as it is before that is saved. Dragging it
