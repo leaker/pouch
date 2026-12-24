@@ -61,7 +61,7 @@ use std::time::Duration;
 use crate::config::{WindowDimensions, WindowDimensionsMode};
 use crate::storage::WindowState;
 use crate::util::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
-use tracing_subscriber::{fmt::time::ChronoLocal, EnvFilter};
+use tracing_subscriber::{fmt::time::LocalTime, EnvFilter};
 
 const DEFAULT_APP_LOG_FILTER: &str = "hook=info,pouch_lib=info,pouch=info";
 const APP_LOG_TARGETS: &[&str] = &["hook", "pouch_lib", "pouch"];
@@ -130,19 +130,21 @@ pub fn run() {
     install_panic_hook();
 
     let builder = tauri::Builder::default()
-        // Updater plugin — registered before the menu / setup hooks so
-        // `app.updater()` is available by the time the silent check task
-        // (spawned in `setup`) wakes up. Configured via
-        // `tauri.conf.json -> plugins.updater` and gated by the
-        // `hook.conf.toml -> [updater]` section read inside
-        // `updater::check_silent`.
-        .plugin(tauri_plugin_updater::Builder::new().build())
         // Cross-platform message dialogs. Used today only by the
         // `updater` module's interactive / error paths; the existing
         // hand-rolled NSAlert in `dialog.rs` (text-input prompt) is
         // macOS-only and still preferred there for the comboboxed URL
         // entry — see that file's module doc for the rationale.
         .plugin(tauri_plugin_dialog::init());
+
+    // macOS-only: the updater plugin, registered before the menu / setup hooks
+    // so `app.updater()` is available by the time the silent check task
+    // (spawned in `setup`) wakes up. Configured via
+    // `tauri.conf.json -> plugins.updater` and gated by the
+    // `hook.conf.toml -> [updater]` section read inside
+    // `updater::check_silent`.
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
     // Windows-only: clipboard plugin backs the Scoop "Copy command"
     // button in `updater::prompt_windows_update` — writes
@@ -1153,7 +1155,9 @@ fn init_tracing() {
 
     let env_filter = tracing_filter_from_env();
     let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_timer(ChronoLocal::new("%Y-%m-%d %H:%M:%S".to_string()))
+        .with_timer(LocalTime::new(time::macros::format_description!(
+            "[year]-[month]-[day] [hour]:[minute]:[second]"
+        )))
         .with_filter(env_filter);
 
     let registry = tracing_subscriber::registry().with(fmt_layer);

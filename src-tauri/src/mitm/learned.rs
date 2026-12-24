@@ -5,7 +5,7 @@
 //! launches at `~/Library/Application Support/Pouch/cache/learned_passthrough.db`.
 //!
 //! The hook side is a `tracing_subscriber::Layer` ([`LearnerLayer`]) — hudsucker
-//! 0.24 has no user-facing error callback on its handler traits, so we tap
+//! 0.25 has no user-facing error callback on its handler traits, so we tap
 //! the only signal it does emit: ERROR-level tracing events under spans whose
 //! `uri` field carries the offending `host:port`.
 

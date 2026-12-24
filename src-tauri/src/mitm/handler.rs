@@ -10,7 +10,6 @@
 //! `&mut self.http_handler`. So storing `request_meta` on the instance is
 //! sound for the request → response transition.
 
-use chrono::Utc;
 use http::{header, HeaderMap, HeaderValue, Response, StatusCode};
 use http_body_util::BodyExt;
 use hudsucker::{hyper::Request, Body, HttpContext, HttpHandler, RequestOrResponse};
@@ -81,7 +80,7 @@ impl HttpHandler for PouchHandler {
     /// servers that rustls + aws-lc-rs cannot speak. Hosts are added to
     /// the passthrough set automatically by the self-learning layer (see
     /// [`super::LearnerLayer`]) when a TLS handshake against them fails.
-    async fn should_intercept(&mut self, _ctx: &HttpContext, req: &Request<Body>) -> bool {
+    async fn should_intercept_connect(&mut self, _ctx: &HttpContext, req: &Request<Body>) -> bool {
         let started_at = Instant::now();
         let Some(authority) = req.uri().authority() else {
             let elapsed = elapsed_ms(started_at);
@@ -551,7 +550,7 @@ impl HttpHandler for PouchHandler {
                         content_type: content_type.clone(),
                         etag,
                         last_modified,
-                        saved_at: Utc::now().to_rfc3339(),
+                        saved_at: cache_store::timestamp(),
                         forwarded_headers: sidecar_headers,
                     };
                     let cache_write_started_at = Instant::now();

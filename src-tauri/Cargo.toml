@@ -6,7 +6,7 @@ authors = ["leaker"]
 license = "MIT"
 repository = "https://github.com/leaker/pouch"
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.94"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -14,16 +14,10 @@ rust-version = "1.77.2"
 name = "pouch_lib"
 
 [build-dependencies]
-tauri-build = { version = "2.6.1", features = [] }
+tauri-build = "2"
 
 [dependencies]
 tauri = { version = "2", features = ["devtools", "macos-proxy"] }
-# Tauri v2 updater — silent post-startup check + interactive "Check for
-# Updates…" menu entry. Wired in `src/updater.rs`; configured via
-# `tauri.conf.json -> plugins.updater` (endpoints + pubkey). Desktop-only
-# (the updater is a no-op on iOS/Android), so the target cfg matches what
-# the plugin's own README recommends.
-tauri-plugin-updater = "2"
 # Cross-platform message-dialog plugin. Used by the updater interactive
 # path (the existing macOS-only NSAlert in `src/dialog.rs` is for the
 # "type a URL" text-input prompt, which the updater never needs); using
@@ -33,10 +27,8 @@ tauri-plugin-dialog = "2"
 # Semantic version parser used by the Windows updater path
 # (`src/updater.rs`) to compare `CARGO_PKG_VERSION` against the `version`
 # field of the GitHub-hosted `latest.json` manifest. macOS goes through
-# `tauri-plugin-updater` which does its own comparison; Windows
-# intentionally bypasses that plugin (latest.json has no
-# `windows-x86_64` entry today — see updater.rs for context) and instead
-# fetches latest.json + parses + compares manually.
+# `tauri-plugin-updater` which does its own comparison; the manifest has no
+# `windows-x86_64` entry for that plugin to use — see updater.rs for context.
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -44,26 +36,29 @@ serde_json = "1"
 # `tauri-build` → `cargo-platform` → `toml`, so promoting it to a direct
 # dep adds no extra compilation; only changes which crate "owns" the edge
 # in the dep graph.
-toml = "0.8"
+toml = "1"
 # Opens the releases page in the default browser from the update dialogs.
 # Only the crate's `open_url` function is used; the plugin itself is not
 # registered (see `updater::open_releases_page`).
 tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["fs", "sync", "io-util", "macros", "rt-multi-thread"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "gzip", "brotli", "deflate", "cookies"] }
+# `native-tls` is the system's TLS stack, the same choice as the proxy's
+# upstream connector on macOS: it reaches old servers that rustls refuses, and
+# Windows builds need no C crypto library.
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "stream", "gzip", "brotli", "deflate", "zstd", "cookies"] }
 regex = "1"
 tempfile = "3"
 percent-encoding = "2"
 url = "2"
 http = "1"
-thiserror = "1"
+thiserror = "2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
 # Embedded SQLite for unified state persistence (storage.db — window state +
 # recent URLs in a single KV table). `bundled` compiles SQLite C source into
 # the binary so we don't depend on the system libsqlite3 version (~700KB).
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Windows-specific deps for the WebView2 native interceptor (phase H).
 # Versions aligned with what wry / tauri 2.x already pull in via the current
@@ -74,17 +69,20 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 # tauri-plugin-updater's full download-and-install flow and never reaches
 # this path, so the dep stays Windows-only.
 tauri-plugin-clipboard-manager = "2"
-webview2-com = "0.38"
+webview2-com = "0.39"
 # `Win32_UI_Shell` is required for `SHCreateMemStream` (used by phase H to
 # build response IStreams from owned `Vec<u8>` bodies — see hook/platform/windows.rs).
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Shell"] }
-windows-core = "0.61"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Shell"] }
+windows-core = "0.62"
 
 # macOS-specific deps. The legacy NSURLProtocol-based interceptor was
 # removed once the MITM proxy reached parity, so the `objc2-web-kit` /
 # `block2` / `dispatch2` deps it pulled in are no longer needed; the
 # remaining objc2-* crates serve dialog / titlebar / mitm trust UI on AppKit.
 [target.'cfg(target_os = "macos")'.dependencies]
+# Downloads, verifies and installs updates (`src/updater.rs`, configured via
+# `tauri.conf.json -> plugins.updater`). Windows only shows a notice.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 # Used for dialog.rs / titlebar.rs / mitm/trust.rs entry points (NSAlert,
@@ -107,37 +105,30 @@ objc2-app-kit = { version = "0.3", features = [
 ] }
 # MITM proxy (mitm/ module). hudsucker = HTTP/S MITM core (CONNECT
 # parsing + per-host leaf cert generation via rcgen). We explicitly pick
-# `decoder + http2 + native-tls-client + rcgen-ca + rustls-client` instead of
-# the `full` feature because `full` also enables `openssl-ca`, which pulls in
+# `decoder + http2 + native-tls-client + rcgen-ca` instead of the `full`
+# feature because `full` also enables `openssl-ca`, which pulls in
 # `openssl-sys` / system openssl. That breaks the universal-apple-darwin CI
 # build: cross-compiling x86_64-apple-darwin from an aarch64-apple-darwin host
 # fails openssl pkg-config probing ($HOST != $TARGET). pouch signs the CA via
 # rcgen and never uses hudsucker's openssl-ca path, so the openssl dep is dead
 # code. macOS-only — Windows uses WebView2's WebResourceRequested API natively
 # (see hook/platform/windows.rs).
-hudsucker = { version = "0.24", default-features = false, features = [
+hudsucker = { version = "0.25", default-features = false, features = [
     "decoder",
     "http2",
     "native-tls-client",
     "rcgen-ca",
-    "rustls-client",
 ] }
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 # The aws_lc_rs CryptoProvider feature must be enabled on rustls so we can
-# call `rustls::crypto::aws_lc_rs::default_provider()`. Cargo unifies features
-# across the dep tree, but reqwest still configures its own ring-based
-# provider per-client, so the two coexist without conflict.
+# call `rustls::crypto::aws_lc_rs::default_provider()` for the proxy's own
+# side of the connection (the one facing the webview).
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-# Promote three transitive deps of `hudsucker` (already in the lockfile via the
-# `full` feature) to direct deps so we can build a custom native-tls upstream
-# connector that works around hudsucker 0.24.1's `with_native_tls_connector()`
-# bug — that builder calls `HttpConnector::new()` without `enforce_http(false)`,
-# so every https URL is rejected by the inner http connector with "invalid URL,
-# scheme is not http". Versions pinned to whatever hudsucker `full` already
-# resolved (Cargo.lock); this only changes which crate "owns" the edge in the
-# dep graph, no extra compilation. Using the OS-native TLS stack lets us reach
-# legacy game / WebSocket endpoints whose TLS configuration rustls (with its
-# stricter defaults) refuses.
+# For the custom native-tls upstream connector in `src/mitm/mod.rs`, which
+# replaces hudsucker's own `with_native_tls_connector()`: that one (still in
+# 0.25.0) builds its `HttpConnector` without `enforce_http(false)`, so every
+# https URL fails with "invalid URL, scheme is not http". The system TLS stack
+# reaches legacy game / WebSocket servers that rustls refuses.
 hyper-tls = { version = "0.6", features = ["alpn"] }
 hyper-util = { version = "0.1", features = ["client-legacy"] }
 native-tls = "0.2"

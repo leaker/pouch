@@ -26,7 +26,6 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
 use tracing::{debug, info, trace, warn};
 
 use crate::cache_store::{self, CacheKey, CachePolicy, Metadata, WriteOutcome};
@@ -369,7 +368,7 @@ async fn fetch_and_cache(
                     content_type: content_type.clone(),
                     etag,
                     last_modified,
-                    saved_at: Utc::now().to_rfc3339(),
+                    saved_at: cache_store::timestamp(),
                     forwarded_headers: forwarded_for_sidecar,
                 };
                 match cache_store::write(cache_key, &body_bytes, &meta).await {

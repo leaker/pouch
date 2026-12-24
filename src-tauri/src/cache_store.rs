@@ -343,6 +343,13 @@ pub struct Metadata {
     pub forwarded_headers: Vec<(String, String)>,
 }
 
+/// The current time in the format of [`Metadata::saved_at`].
+pub fn timestamp() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 static CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(test)]

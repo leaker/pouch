@@ -103,7 +103,7 @@ pub fn start() -> Result<u16, MitmError> {
 
     // Build a native-tls upstream connector by hand and feed it to hudsucker
     // through the generic `with_http_connector` builder method. We avoid
-    // hudsucker 0.24.1's `with_native_tls_connector` because its internal
+    // hudsucker's `with_native_tls_connector` (still in 0.25.0) because its internal
     // `HttpsConnector::from((HttpConnector::new(), tls))` skips
     // `enforce_http(false)` on the inner http connector — every https URL is
     // then rejected with "invalid URL, scheme is not http". By replicating
@@ -199,7 +199,7 @@ const POUCH_DATA_STORE_ID: [u8; 16] = [
 /// Configure a [`tauri::WebviewWindowBuilder`] for the macOS WKWebView path.
 /// Two responsibilities, intentionally chained in this order:
 ///
-/// 1. **`.data_store_identifier(...)`** — pin the WKWebView to a
+/// 1. **`.profile_identifier(...)`** — pin the WKWebView to a
 ///    `dataStoreForIdentifier:`-backed `WKWebsiteDataStore` so cookies
 ///    and other site data persist across launches even for
 ///    unsigned / ad-hoc-signed binaries (see [`POUCH_DATA_STORE_ID`]
@@ -232,7 +232,7 @@ pub fn apply_proxy_to_builder<R: tauri::Runtime, M: tauri::Manager<R>>(
     // failed to start.
     let builder = builder
         .incognito(false)
-        .data_store_identifier(POUCH_DATA_STORE_ID);
+        .profile_identifier(POUCH_DATA_STORE_ID);
     tracing::info!(
         target: "hook",
         "[mitm] webview data_store_identifier set"
