@@ -127,14 +127,9 @@ static UPDATER_AUTO_CHECK: AtomicBool = AtomicBool::new(true);
 /// VSCode's `window.newWindowDimensions` semantics for clarity.
 ///
 /// TOML shapes:
-/// - `"default"`    → ordinary floating window at the
-///   `DEFAULT_WINDOW_{WIDTH,HEIGHT}` (1280x960) baseline; not maximised, not
-///   fullscreen.
-/// - `"inherit"`    → restore position / size / mode from the previous
-///   session (persisted in `storage.db` — see [`crate::storage`]); falls
-///   back to the same default 1280x960 geometry as `"default"` on first
-///   launch. Default when the field is omitted (VSCode-style UX —
-///   first-launch fallback to default 1280x960).
+/// - `"default"`    → ordinary floating window of 1280x960.
+/// - `"inherit"`    → the way the user left the last window; see
+///   [`crate::geometry`]. Default when the field is omitted.
 /// - `"maximized"`  → fill the work area (excludes macOS menubar/dock or
 ///   Windows taskbar).
 /// - `"fullscreen"` → real fullscreen, hides window chrome.
@@ -145,8 +140,7 @@ pub enum WindowDimensions {
     /// String mode: `"default"` | `"inherit"` | `"maximized"` | `"fullscreen"`.
     Mode(WindowDimensionsMode),
     /// Pixel size: `{ width = <px>, height = <px> }`. `u32` deserialisation
-    /// already rejects negatives; zero values fall back to default at apply
-    /// time (see `lib.rs`).
+    /// already rejects negatives; a zero opens the window maximised.
     Size { width: u32, height: u32 },
 }
 
@@ -154,12 +148,6 @@ pub enum WindowDimensions {
 #[serde(rename_all = "lowercase")]
 pub enum WindowDimensionsMode {
     Default,
-    /// Restore the last persisted window position / size / mode from
-    /// `storage.db` (see [`crate::storage`]). Falls back to the same
-    /// default 1280x960 geometry as [`WindowDimensionsMode::Default`] when
-    /// `storage.db` is missing or has no `window_state` row recorded yet
-    /// (typical on first launch). The row is updated on every resize /
-    /// move via a 1-second debounced save.
     Inherit,
     Maximized,
     Fullscreen,

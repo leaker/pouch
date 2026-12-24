@@ -40,18 +40,19 @@
 startup_urls = ["https://www.leelib.com"]
 
 # -----------------------------------------------------------------------------
-# window_dimensions: initial dimensions applied uniformly to the main window
-# and every additional window.
+# window_dimensions: how windows open. With more than one, each opens a little
+# to the bottom right of the one before. A popup for which the page itself
+# names a size or a place gets those instead, as far as the screen allows.
 # -----------------------------------------------------------------------------
 # Accepted values (VSCode-style naming, mirrors `window.newWindowDimensions`):
 #
 #   "default"    — ordinary floating window at the 1280x960 baseline; not
 #                  maximised, not fullscreen.
-#   "inherit"    — restore position / size / mode from the previous session
-#                  (persisted in storage.db, sibling of this file). Falls
-#                  back to the same 1280x960 geometry as "default" on first
-#                  launch when no state has been recorded yet. Default when
-#                  the field is omitted.
+#   "inherit"    — where and how large the last window was when you left it,
+#                  maximised or fullscreen included (kept in storage.db next
+#                  to this file). The same as "default" on first launch, or
+#                  when the screen it was on is gone. Default when the field
+#                  is omitted.
 #   "maximized"  — fill the OS work area (excludes macOS menubar/dock and
 #                  the Windows taskbar).
 #   "fullscreen" — real fullscreen, hides window chrome (title bar, traffic

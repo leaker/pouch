@@ -12,8 +12,8 @@ use tauri::webview::{NewWindowFeatures, NewWindowResponse, PageLoadEvent, PageLo
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 use url::Url;
 
-use crate::config::{WindowDimensions, WindowDimensionsMode};
-use crate::util::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
+use crate::config::WindowDimensions;
+use crate::geometry::{self, Placement};
 
 /// Title of a window that has nothing to show yet. A page that finishes
 /// loading under this title has none of its own.
@@ -21,7 +21,12 @@ const LOADING_TITLE: &str = "\u{23f3} Loading...";
 /// Title of a window whose page has neither a title nor a host name.
 const FALLBACK_TITLE: &str = "Pouch";
 
-type Builder<'a> = WebviewWindowBuilder<'a, Wry, AppHandle>;
+/// Labels of windows that are placed the usual way start with this.
+const WINDOW: &str = "window-";
+/// Labels of windows whose page chose their size or place start with this.
+const POPUP: &str = "popup-";
+
+pub(crate) type Builder<'a> = WebviewWindowBuilder<'a, Wry, AppHandle>;
 
 /// What every window is built with. Managed as Tauri state.
 pub(crate) struct Settings {
@@ -50,8 +55,8 @@ pub(crate) fn open(app: &AppHandle, url: Url) -> tauri::Result<WebviewWindow> {
     } else {
         url.clone()
     };
-    let builder = new_builder(app, first, LOADING_TITLE);
-    let builder = apply_dimensions(builder, app.state::<Settings>().dimensions);
+    let builder = new_builder(app, WINDOW, first, LOADING_TITLE);
+    let builder = Placement::usual(app, app.state::<Settings>().dimensions).apply(builder);
     #[cfg(target_os = "macos")]
     let builder = crate::mitm::apply_proxy_to_builder(builder);
     let window = builder.build()?;
@@ -64,7 +69,7 @@ pub(crate) fn open(app: &AppHandle, url: Url) -> tauri::Result<WebviewWindow> {
         crate::hook::platform::intercept_requests(&window);
         window.navigate(url)?;
     }
-    crate::install_window_state_listener(&window);
+    geometry::remember(&window);
     Ok(window)
 }
 
@@ -93,13 +98,17 @@ fn open_for_page(app: &AppHandle, url: Url, features: NewWindowFeatures) -> NewW
     } else {
         FALLBACK_TITLE
     };
-    // A page that names a size gets it, and leaves the user's own alone.
-    let has_size = features.size().is_some();
-    let mut builder = new_builder(app, blank_page(), title);
-    if !has_size {
-        builder = apply_dimensions(builder, settings.dimensions);
-    }
-    let window = match builder.window_features(features).build() {
+    // A page that names a size or a place gets it, but only for this window.
+    let (size, position) = (features.size(), features.position());
+    let is_popup = size.is_some() || position.is_some();
+    let (label, placement) = if is_popup {
+        (POPUP, Placement::asked(app, size, position))
+    } else {
+        (WINDOW, Placement::usual(app, settings.dimensions))
+    };
+    // The features also say which web view the new one belongs to.
+    let builder = new_builder(app, label, blank_page(), title).window_features(features);
+    let window = match placement.apply(builder).build() {
         Ok(window) => window,
         Err(e) => {
             tracing::warn!(target: "hook", "[window] opening {url} for a page failed: {e}");
@@ -120,8 +129,8 @@ fn open_for_page(app: &AppHandle, url: Url, features: NewWindowFeatures) -> NewW
             crate::hook::platform::intercept_requests(&window);
         });
     }
-    if !has_size {
-        crate::install_window_state_listener(&window);
+    if !is_popup {
+        geometry::remember(&window);
     }
     NewWindowResponse::Create { window }
 }
@@ -130,10 +139,15 @@ fn blank_page() -> Url {
     Url::parse("about:blank").expect("a valid address")
 }
 
+/// The number in the label of a window that is placed the usual way.
+pub(crate) fn number(label: &str) -> Option<usize> {
+    label.strip_prefix(WINDOW)?.parse().ok()
+}
+
 /// What all windows have in common.
-fn new_builder<'a>(app: &'a AppHandle, url: Url, title: &str) -> Builder<'a> {
+fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Builder<'a> {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
-    let label = format!("window-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let label = format!("{label}{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let app_for_popups = app.clone();
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title(title)
@@ -150,29 +164,6 @@ fn new_builder<'a>(app: &'a AppHandle, url: Url, title: &str) -> Builder<'a> {
         builder = builder.initialization_script_for_all_frames(script);
     }
     builder
-}
-
-/// Apply `window_dimensions` from `hook.conf.toml`. Every mode starts from a
-/// size, so that leaving fullscreen or un-maximising never ends at Tauri's
-/// cramped 800x600.
-fn apply_dimensions(builder: Builder<'_>, dimensions: WindowDimensions) -> Builder<'_> {
-    let builder = builder.inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT);
-    match dimensions {
-        WindowDimensions::Mode(WindowDimensionsMode::Default) => builder,
-        WindowDimensions::Mode(WindowDimensionsMode::Inherit) => crate::apply_inherit_mode(builder),
-        WindowDimensions::Mode(WindowDimensionsMode::Maximized) => builder.maximized(true),
-        WindowDimensions::Mode(WindowDimensionsMode::Fullscreen) => builder.fullscreen(true),
-        WindowDimensions::Size { width, height } if width > 0 && height > 0 => {
-            builder.inner_size(f64::from(width), f64::from(height))
-        }
-        WindowDimensions::Size { width, height } => {
-            tracing::warn!(
-                target: "hook",
-                "[window] window_dimensions {width}x{height} is no size; opening maximised"
-            );
-            builder.maximized(true)
-        }
-    }
 }
 
 /// The titlebar buttons, and what wry leaves out of its web view.
