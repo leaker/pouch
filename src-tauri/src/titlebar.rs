@@ -355,7 +355,7 @@ unsafe fn install_on_ns_window(
 /// before them, and a subtitle has a line of its own.
 fn add_toolbar(window: &NSWindow, mtm: MainThreadMarker) {
     let before = window.frame();
-    let content = window.contentRectForFrameRect(before);
+    let page = window.contentRectForFrameRect(before).size;
 
     let toolbar = NSToolbar::new(mtm);
     // It is empty, so its context menu has nothing to offer. macOS 14 does not
@@ -367,11 +367,12 @@ fn add_toolbar(window: &NSWindow, mtm: MainThreadMarker) {
     window.setToolbar(Some(&toolbar));
     hide_toolbar_in_fullscreen(window);
 
-    // AppKit has resized the window for it. The page keeps the size it was
-    // given, and the window its top left corner.
-    let mut frame = window.frameRectForContentRect(content);
-    frame.origin = NSPoint::new(before.origin.x, before.max().y - frame.size.height);
-    window.setFrame_display(frame, true);
+    // The web view reaches underneath the titlebar. Make the window that much
+    // higher, so that the page gets the size meant for it.
+    let titlebar = window.frame().size.height - window.contentLayoutRect().size.height;
+    let size = NSSize::new(before.size.width, page.height + titlebar);
+    let origin = NSPoint::new(before.origin.x, before.max().y - size.height);
+    window.setFrame_display(NSRect::new(origin, size), true);
 }
 
 /// A window with a toolbar keeps it in fullscreen, unless its delegate says

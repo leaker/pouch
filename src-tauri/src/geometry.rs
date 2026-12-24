@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
-use tauri::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
+use tauri::{LogicalPosition, LogicalSize};
 
 use crate::config::{WindowDimensions, WindowDimensionsMode};
 use crate::storage;
@@ -40,9 +40,7 @@ struct Rect {
 }
 
 impl Rect {
-    fn new(position: PhysicalPosition<i32>, size: PhysicalSize<u32>, scale: f64) -> Self {
-        let position = position.to_logical(scale);
-        let size = size.to_logical(scale);
+    fn new(position: LogicalPosition<f64>, size: LogicalSize<f64>) -> Self {
         Self {
             x: position.x,
             y: position.y,
@@ -116,12 +114,11 @@ impl Reading {
         if window.is_minimized().ok()? {
             return None;
         }
+        let scale = window.scale_factor().ok()?;
+        let position = window.outer_position().ok()?.to_logical(scale);
+        let size = page_size(window)?;
         Some(Self {
-            rect: Rect::new(
-                window.outer_position().ok()?,
-                window.inner_size().ok()?,
-                window.scale_factor().ok()?,
-            ),
+            rect: Rect::new(position, size),
             maximized: window.is_maximized().ok()?,
             fullscreen: window.is_fullscreen().ok()?,
         })
@@ -382,6 +379,23 @@ fn beside(
         })
 }
 
+/// How much of the page a window shows. On macOS this is less than Tauri's
+/// inner size, which includes the title bar: the web view reaches underneath.
+#[cfg(target_os = "macos")]
+fn page_size(window: &WebviewWindow) -> Option<LogicalSize<f64>> {
+    let window = window.ns_window().ok()?.cast::<objc2_app_kit::NSWindow>();
+    // SAFETY: this window's live NSWindow, on the main thread, where Pouch
+    // opens windows and Tauri reports their events.
+    let size = unsafe { window.as_ref()? }.contentLayoutRect().size;
+    Some(LogicalSize::new(size.width, size.height))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn page_size(window: &WebviewWindow) -> Option<LogicalSize<f64>> {
+    let scale = window.scale_factor().ok()?;
+    Some(window.inner_size().ok()?.to_logical(scale))
+}
+
 /// The windows a new one should not cover, in the order they were opened.
 fn open_windows(app: &AppHandle) -> Vec<Rect> {
     let mut windows: Vec<_> = app
@@ -433,7 +447,8 @@ fn screens(app: &AppHandle) -> Vec<Rect> {
         .iter()
         .map(|monitor| {
             let area = monitor.work_area();
-            Rect::new(area.position, area.size, monitor.scale_factor())
+            let scale = monitor.scale_factor();
+            Rect::new(area.position.to_logical(scale), area.size.to_logical(scale))
         })
         .collect()
 }
