@@ -9,6 +9,9 @@
 //! - **`window.close()` and `window.focus()`.** The same delegate ignores them.
 //!   A link that reuses a window, with `target="name"`, needs the second one,
 //!   or the page changes somewhere behind the window it was clicked in.
+//! - **`screenX` and `outerWidth`.** Without an answer from the delegate they
+//!   are 0, and a page that centres a login window over itself puts it in a
+//!   corner of the screen.
 //! - **Drag and drop.** Every window is built with
 //!   `disable_drag_drop_handler()`, so pages receive the HTML5 drag events.
 //!   wry's `WKWebView` subclass still overrides `draggingUpdated:` and answers
@@ -82,8 +85,15 @@ fn complete_ui_delegate(view: &WKWebView) {
             did_close as *const (),
             c"v@:@",
         );
-        // Not in the public protocol; WebKit has no other way to ask for this.
+        // These two are not in the public protocol; WebKit has no other way to
+        // ask for them.
         add_method(class, sel!(_focusWebView:), focus as *const (), c"v@:@");
+        add_method(
+            class,
+            sel!(_webView:getWindowFrameWithCompletionHandler:),
+            window_frame as *const (),
+            c"v@:@@?",
+        );
         // WebKit asks a delegate what it implements only when it is set.
         view.setUIDelegate(Some(&delegate));
     }
@@ -168,6 +178,17 @@ extern "C-unwind" fn focus(_: &AnyObject, _: Sel, view: &WKWebView) {
     if let Some(window) = view.window() {
         window.makeKeyAndOrderFront(None);
     }
+}
+
+/// A page wants to know where its window is.
+extern "C-unwind" fn window_frame(
+    _: &AnyObject,
+    _: Sel,
+    view: &WKWebView,
+    reply: &Block<dyn Fn(NSRect)>,
+) {
+    let window = view.window();
+    reply.call((window.map_or(NSRect::ZERO, |window| window.frame()),));
 }
 
 /// Show a page's message as a sheet on its window. The page stands still until
