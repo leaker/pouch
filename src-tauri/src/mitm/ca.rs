@@ -76,8 +76,8 @@ pub fn load_or_create_authority() -> Result<RcgenAuthority, MitmError> {
         (cert_pem, key_pem)
     };
 
-    let key = KeyPair::from_pem(&key_pem)
-        .map_err(|e| MitmError::Ca(format!("parse CA key PEM: {e}")))?;
+    let key =
+        KeyPair::from_pem(&key_pem).map_err(|e| MitmError::Ca(format!("parse CA key PEM: {e}")))?;
     let issuer = Issuer::from_ca_cert_pem(&cert_pem, key)
         .map_err(|e| MitmError::Ca(format!("parse CA cert PEM: {e}")))?;
 

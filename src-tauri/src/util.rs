@@ -138,9 +138,8 @@ pub fn windows_legacy_portable_dir() -> Option<PathBuf> {
 /// silently than surface a useless modal.
 #[cfg(target_os = "macos")]
 pub fn reveal_pouch_folder() -> std::io::Result<()> {
-    let path = macos_app_support_dir().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "$HOME unavailable")
-    })?;
+    let path = macos_app_support_dir()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "$HOME unavailable"))?;
     if !path.exists() {
         std::fs::create_dir_all(&path)?;
     }
@@ -286,19 +285,28 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn collapses_parent_in_middle() {
-        assert_eq!(lexical_normalize(Path::new("/a/b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(
+            lexical_normalize(Path::new("/a/b/../c")),
+            PathBuf::from("/a/c")
+        );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn collapses_trailing_parent() {
-        assert_eq!(lexical_normalize(Path::new("/a/b/c/..")), PathBuf::from("/a/b"));
+        assert_eq!(
+            lexical_normalize(Path::new("/a/b/c/..")),
+            PathBuf::from("/a/b")
+        );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn drops_current_dir_segments() {
-        assert_eq!(lexical_normalize(Path::new("/a/./b")), PathBuf::from("/a/b"));
+        assert_eq!(
+            lexical_normalize(Path::new("/a/./b")),
+            PathBuf::from("/a/b")
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -306,7 +314,10 @@ mod tests {
     fn preserves_leading_parent_in_relative() {
         // Relative paths whose `..` escapes the start must keep the `..` —
         // we have no anchor to resolve them against at lexical level.
-        assert_eq!(lexical_normalize(Path::new("../foo")), PathBuf::from("../foo"));
+        assert_eq!(
+            lexical_normalize(Path::new("../foo")),
+            PathBuf::from("../foo")
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -337,7 +348,10 @@ mod tests {
     #[test]
     fn relative_parent_after_segment_pops_segment_only() {
         // `a/b/../../c` should collapse to `c`, NOT to `../c`.
-        assert_eq!(lexical_normalize(Path::new("a/b/../../c")), PathBuf::from("c"));
+        assert_eq!(
+            lexical_normalize(Path::new("a/b/../../c")),
+            PathBuf::from("c")
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -388,7 +402,11 @@ mod tests {
     fn user_data_dir_matches_user_data_path() {
         // user_data_dir is just a convenience alias; the contract is "same
         // result as user_data_path".
-        for kind in [UserDataKind::Inject, UserDataKind::Overrides, UserDataKind::Config] {
+        for kind in [
+            UserDataKind::Inject,
+            UserDataKind::Overrides,
+            UserDataKind::Config,
+        ] {
             assert_eq!(user_data_dir(kind), user_data_path(kind));
         }
     }
@@ -428,8 +446,7 @@ mod tests {
         // NotFound io::Error rather than silently spawning `open` against a
         // bogus path. (The happy path actually invokes `open`, which would
         // launch Finder mid-test — we deliberately do NOT exercise that.)
-        let err =
-            reveal_pouch_folder().expect_err("reveal_pouch_folder must fail without HOME");
+        let err = reveal_pouch_folder().expect_err("reveal_pouch_folder must fail without HOME");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 
         // Restore.

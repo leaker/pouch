@@ -364,9 +364,7 @@ async fn prompt_windows_update(app: AppHandle, version: String) {
     let title = "Update available";
 
     if is_scoop_install() {
-        let message = format!(
-            "Pouch v{version} is available. Update with:\n\nscoop update pouch"
-        );
+        let message = format!("Pouch v{version} is available. Update with:\n\nscoop update pouch");
         if ask_dialog(&app, title, &message, "Copy command", "Later").await {
             if let Err(e) = app.clipboard().write_text("scoop update pouch".to_string()) {
                 warn!(
@@ -381,9 +379,8 @@ async fn prompt_windows_update(app: AppHandle, version: String) {
             info!(target: "hook", "[updater] user deferred v{version} (scoop)");
         }
     } else {
-        let message = format!(
-            "Pouch v{version} is available. Download the latest release from GitHub."
-        );
+        let message =
+            format!("Pouch v{version} is available. Download the latest release from GitHub.");
         if ask_dialog(&app, title, &message, "Open release page", "Later").await {
             if let Err(e) = app.shell().open(RELEASES_URL, None) {
                 warn!(target: "hook", "[updater] shell open {RELEASES_URL} failed: {e}");

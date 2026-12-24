@@ -176,7 +176,9 @@ fn set_raw(conn: &Connection, key: &str, value: &str) {
 /// open, lock poisoning, JSON encoding, SQL execution) are swallowed —
 /// window-state persistence is a UX nicety, never a correctness path.
 pub fn save_window_state(state: WindowState) {
-    let Ok(json) = serde_json::to_string(&state) else { return };
+    let Ok(json) = serde_json::to_string(&state) else {
+        return;
+    };
     let Some(mutex) = db() else { return };
     let Ok(conn) = mutex.lock() else { return };
     set_raw(&conn, KEY_WINDOW_STATE, &json);
@@ -204,8 +206,12 @@ pub fn load_window_state() -> Option<WindowState> {
 /// of record; silently starting fresh is the right failure mode.
 pub fn load_recent_urls() -> Vec<String> {
     let Some(mutex) = db() else { return Vec::new() };
-    let Ok(conn) = mutex.lock() else { return Vec::new() };
-    let Some(raw) = get_raw(&conn, KEY_RECENT_URLS) else { return Vec::new() };
+    let Ok(conn) = mutex.lock() else {
+        return Vec::new();
+    };
+    let Some(raw) = get_raw(&conn, KEY_RECENT_URLS) else {
+        return Vec::new();
+    };
     serde_json::from_str(&raw).unwrap_or_default()
 }
 

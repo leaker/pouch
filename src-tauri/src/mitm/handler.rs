@@ -555,8 +555,7 @@ impl HttpHandler for PouchHandler {
                         forwarded_headers: sidecar_headers,
                     };
                     let cache_write_started_at = Instant::now();
-                    let outcome =
-                        cache_store::write(&meta.cache_key, &body_bytes, &metadata).await;
+                    let outcome = cache_store::write(&meta.cache_key, &body_bytes, &metadata).await;
                     cache_write_ms = Some(elapsed_ms(cache_write_started_at));
                     match outcome {
                         Err(e) => {

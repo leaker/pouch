@@ -26,27 +26,18 @@
 //! Dev builds (`debug_assertions`) read straight from the repo root and
 //! do not need bootstrapping — `bootstrap_user_dir` is a no-op there.
 
-#[cfg(all(
-    any(target_os = "macos", target_os = "windows"),
-    not(debug_assertions)
-))]
+#[cfg(all(any(target_os = "macos", target_os = "windows"), not(debug_assertions)))]
 pub use prod::bootstrap_user_dir;
 
 /// No-op shim for the dev / unsupported-platform build configurations.
 /// Lets `lib.rs` call `bootstrap::bootstrap_user_dir(...)` unconditionally
 /// without a matching cfg gate at the call site.
-#[cfg(not(all(
-    any(target_os = "macos", target_os = "windows"),
-    not(debug_assertions)
-)))]
+#[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(debug_assertions))))]
 pub fn bootstrap_user_dir(_app: &tauri::AppHandle) {
     // Dev / unsupported target: nothing to do.
 }
 
-#[cfg(all(
-    any(target_os = "macos", target_os = "windows"),
-    not(debug_assertions)
-))]
+#[cfg(all(any(target_os = "macos", target_os = "windows"), not(debug_assertions)))]
 mod prod {
     use std::fs;
     use std::path::{Path, PathBuf};

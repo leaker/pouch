@@ -49,7 +49,9 @@ use objc2_app_kit::{
     NSButton, NSControlSize, NSImage, NSLayoutAttribute, NSProgressIndicator,
     NSProgressIndicatorStyle, NSTitlebarAccessoryViewController, NSView, NSWindow,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+};
 use tauri::{AppHandle, Manager, WindowEvent};
 
 use crate::util::reveal_pouch_folder;
@@ -245,11 +247,7 @@ thread_local! {
 /// `ns_window_ptr` MUST be a valid `NSWindow *` (autoreleased — we treat
 /// it as a borrow). Tauri's `WebviewWindow::ns_window()` is the only
 /// caller path we wire up.
-unsafe fn install_on_ns_window(
-    ns_window_ptr: *mut c_void,
-    mtm: MainThreadMarker,
-    label: &str,
-) {
+unsafe fn install_on_ns_window(ns_window_ptr: *mut c_void, mtm: MainThreadMarker, label: &str) {
     if ns_window_ptr.is_null() {
         tracing::warn!(target: "hook", "[titlebar] ns_window pointer was null; skipping");
         return;
@@ -344,9 +342,7 @@ unsafe fn install_on_ns_window(
     // isn't gated on by default), so we call it via `msg_send!`.
     // Safe: the selector exists on every macOS >= 10.10
     // (NSTitlebarAccessoryViewController landed in 10.10).
-    let _: () = unsafe {
-        msg_send![window, addTitlebarAccessoryViewController: &*accessory]
-    };
+    let _: () = unsafe { msg_send![window, addTitlebarAccessoryViewController: &*accessory] };
 }
 
 /// Helper: build one image-only NSButton wired to `target`/`action`, place
@@ -382,9 +378,8 @@ fn add_symbol_button(
         return;
     };
 
-    let button = unsafe {
-        NSButton::buttonWithImage_target_action(&image, Some(target), Some(action), mtm)
-    };
+    let button =
+        unsafe { NSButton::buttonWithImage_target_action(&image, Some(target), Some(action), mtm) };
     button.setFrame(NSRect::new(
         NSPoint::new(x_origin, 0.0),
         NSSize::new(BUTTON_W, BUTTON_H),
@@ -422,7 +417,12 @@ fn add_devtools_button(
     };
 
     let button = unsafe {
-        NSButton::buttonWithImage_target_action(&image, Some(target), Some(sel!(toggleDevTools:)), mtm)
+        NSButton::buttonWithImage_target_action(
+            &image,
+            Some(target),
+            Some(sel!(toggleDevTools:)),
+            mtm,
+        )
     };
     button.setFrame(NSRect::new(
         NSPoint::new(x_origin, 0.0),
@@ -531,10 +531,9 @@ pub fn update_devtools_button_image(label: &str, is_open: bool) {
     };
     let symbol_ns = NSString::from_str(symbol_name);
     let a11y_ns = NSString::from_str(DEVTOOLS_A11Y_LABEL);
-    let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &symbol_ns,
-        Some(&a11y_ns),
-    ) else {
+    let Some(image) =
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&symbol_ns, Some(&a11y_ns))
+    else {
         tracing::warn!(
             target: "hook",
             "[titlebar] update_devtools_button_image: SF Symbol {:?} unavailable",

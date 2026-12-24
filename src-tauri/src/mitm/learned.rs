@@ -73,9 +73,8 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Open (or create) the SQLite file, creating the parent dir if needed.
 fn open_conn() -> rusqlite::Result<Connection> {
-    let path = store_path().ok_or_else(|| {
-        rusqlite::Error::InvalidPath(PathBuf::from("learned_passthrough.db"))
-    })?;
+    let path = store_path()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(PathBuf::from("learned_passthrough.db")))?;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -352,8 +351,7 @@ where
         }
 
         // Diagnostic: confirm that hudsucker ERROR events are actually being dispatched in here.
-        if metadata.target().starts_with("hudsucker")
-            && metadata.level() == &tracing::Level::ERROR
+        if metadata.target().starts_with("hudsucker") && metadata.level() == &tracing::Level::ERROR
         {
             tracing::debug!(
                 target: "hook",
@@ -409,7 +407,10 @@ mod tests {
 
     #[test]
     fn normalise_host_strips_port_and_lowercases() {
-        assert_eq!(normalise_host("Example.COM:443").as_deref(), Some("example.com"));
+        assert_eq!(
+            normalise_host("Example.COM:443").as_deref(),
+            Some("example.com")
+        );
         assert_eq!(normalise_host("host"), Some("host".into()));
         assert_eq!(normalise_host(""), None);
         assert_eq!(normalise_host("[::1]:8080").as_deref(), Some("[::1]"));
@@ -439,9 +440,7 @@ mod tests {
         assert!(is_learnable_error(
             "rustls: invalid peer certificate: unknown CA"
         ));
-        assert!(is_learnable_error(
-            "received fatal alert: protocol_version"
-        ));
+        assert!(is_learnable_error("received fatal alert: protocol_version"));
 
         // Should NOT learn: transient network errors, passthrough won't fix them.
         assert!(!is_learnable_error(

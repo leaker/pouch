@@ -73,7 +73,11 @@ pub fn install_to_login_keychain(ca_pem_path: &Path) -> Result<(), String> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("security exit {}: {}", output.status, stderr.trim()));
+        return Err(format!(
+            "security exit {}: {}",
+            output.status,
+            stderr.trim()
+        ));
     }
     Ok(())
 }

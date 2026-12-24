@@ -230,7 +230,9 @@ pub fn apply_proxy_to_builder<R: tauri::Runtime, M: tauri::Manager<R>>(
     // binaries. Always applied regardless of proxy state — the two configs
     // are independent and the cookie fix matters even if the proxy somehow
     // failed to start.
-    let builder = builder.incognito(false).data_store_identifier(POUCH_DATA_STORE_ID);
+    let builder = builder
+        .incognito(false)
+        .data_store_identifier(POUCH_DATA_STORE_ID);
     tracing::info!(
         target: "hook",
         "[mitm] webview data_store_identifier set"
