@@ -8,6 +8,8 @@
 //! Requests are intercepted by the proxy on macOS (`mitm`) and by a WebView2
 //! handler on Windows ([`hook::platform`]).
 
+#[cfg(target_os = "macos")]
+mod alert;
 pub mod bootstrap;
 pub mod cache_store;
 pub mod config;
@@ -253,12 +255,8 @@ pub fn run() {
         })
         .on_menu_event(|app, event| {
             if event.id() == MENU_ID_OPEN_DEVTOOLS {
-                // Another app may have the focus while the menu is used, so
-                // any window will do if none has it.
-                let windows = app.webview_windows();
-                let focused = windows.values().find(|w| w.is_focused().unwrap_or(false));
-                if let Some(window) = focused.or_else(|| windows.values().next()) {
-                    titlebar::toggle_devtools(window);
+                if let Some(window) = window::front(app) {
+                    titlebar::toggle_devtools(&window);
                 }
             }
             if event.id() == MENU_ID_REVEAL_FOLDER {

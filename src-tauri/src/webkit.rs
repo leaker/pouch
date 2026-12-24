@@ -22,18 +22,19 @@
 //! needs none of this: WebView2 has its own dialogs, closes windows, and opens
 //! an unhandled drop in a new tab.
 
-use std::cell::Cell;
 use std::ffi::CStr;
 use std::sync::Once;
 
-use block2::{Block, RcBlock};
+use block2::Block;
 use objc2::ffi::class_addMethod;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{class, sel, MainThreadOnly};
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSModalResponse, NSTextField};
+use objc2_app_kit::NSTextField;
 use objc2_foundation::{ns_string, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::{WKFrameInfo, WKWebView};
 use tauri::WebviewWindow;
+
+use crate::alert;
 
 /// Fill the gaps. Call it for every new window: the first call changes the
 /// classes, which later windows share.
@@ -191,8 +192,8 @@ extern "C-unwind" fn window_frame(
     reply.call((window.map_or(NSRect::ZERO, |window| window.frame()),));
 }
 
-/// Show a page's message as a sheet on its window. The page stands still until
-/// `answer` is called, with whether OK was pressed.
+/// Show a page's message on its window. The page stands still until `answer` is
+/// called, with whether OK was pressed.
 fn show_dialog(
     view: &WKWebView,
     frame: &WKFrameInfo,
@@ -201,9 +202,8 @@ fn show_dialog(
     input: Option<&NSTextField>,
     answer: impl FnOnce(bool) + 'static,
 ) {
-    let answer = Answer(Cell::new(Some(answer)));
     let Some(window) = view.window() else {
-        return;
+        return answer(false);
     };
     // SAFETY: plain getters of live objects.
     let (host, port) = unsafe {
@@ -211,43 +211,18 @@ fn show_dialog(
         (origin.host(), origin.port())
     };
 
-    let alert = NSAlert::new(view.mtm());
-    alert.setMessageText(&NSString::from_str(&dialog_title(&host.to_string(), port)));
-    alert.setInformativeText(&NSString::from_str(&shorten(&message.to_string())));
-    alert.addButtonWithTitle(ns_string!("OK"));
-    if can_cancel {
-        alert.addButtonWithTitle(ns_string!("Cancel"));
-    }
-    let sheet = alert.window();
-    // A page must not be able to keep Pouch from quitting.
-    sheet.setPreventsApplicationTerminationWhenModal(false);
+    let title = dialog_title(&host.to_string(), port);
+    let buttons: &[&str] = if can_cancel {
+        &["OK", "Cancel"]
+    } else {
+        &["OK"]
+    };
+    let alert = alert::new(view.mtm(), &title, &shorten(&message.to_string()), buttons);
     if let Some(input) = input {
         alert.setAccessoryView(Some(input));
-        sheet.setInitialFirstResponder(Some(input));
+        alert.window().setInitialFirstResponder(Some(input));
     }
-    let on_close = RcBlock::new(move |response: NSModalResponse| {
-        answer.call(response == NSAlertFirstButtonReturn);
-    });
-    alert.beginSheetModalForWindow_completionHandler(&window, Some(&on_close));
-}
-
-/// Calls its function once: with the button that closed the dialog, or with
-/// "Cancel" when the dialog goes away without one. WebKit raises an exception
-/// if a page never gets its answer.
-struct Answer<F: FnOnce(bool)>(Cell<Option<F>>);
-
-impl<F: FnOnce(bool)> Answer<F> {
-    fn call(&self, ok: bool) {
-        if let Some(function) = self.0.take() {
-            function(ok);
-        }
-    }
-}
-
-impl<F: FnOnce(bool)> Drop for Answer<F> {
-    fn drop(&mut self) {
-        self.call(false);
-    }
+    alert::show_on(&alert, &window, answer);
 }
 
 /// Who is talking, so that a page cannot pass its message off as Pouch's.
@@ -297,7 +272,6 @@ fn use_webkit_drag_handling(view: &WKWebView) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::rc::Rc;
 
     #[test]
     fn a_dialog_names_its_origin() {
@@ -315,23 +289,5 @@ mod tests {
         let tall = shorten(&"a\n".repeat(100));
         assert_eq!(tall.lines().count(), 25);
         assert!(tall.ends_with("a\u{2026}"));
-    }
-
-    #[test]
-    fn a_page_gets_exactly_one_answer() {
-        let answers = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let record = |answers: &Rc<std::cell::RefCell<Vec<bool>>>| {
-            let answers = answers.clone();
-            Answer(Cell::new(Some(move |ok| answers.borrow_mut().push(ok))))
-        };
-
-        let pressed = record(&answers);
-        pressed.call(true);
-        pressed.call(false);
-        drop(pressed);
-        assert_eq!(*answers.borrow(), [true]);
-
-        drop(record(&answers));
-        assert_eq!(*answers.borrow(), [true, false]);
     }
 }

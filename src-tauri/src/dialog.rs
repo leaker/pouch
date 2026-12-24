@@ -1,30 +1,29 @@
 //! Pouch's own dialogs.
 //!
-//! - [`tell`] and [`ask`] are plain message boxes, on both platforms.
+//! - [`tell`] and [`ask`] show a message while everything else goes on.
 //! - The "New Window" prompt (macOS) is a native `NSAlert` carrying an
 //!   `NSComboBox` that asks for an http(s) URL and, on OK, opens it as an
 //!   additional `WebviewWindow`. Its dropdown lists the recently submitted
 //!   URLs ([`crate::recent`]).
 
-#[cfg(target_os = "macos")]
-use rfd::MessageLevel;
-use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult};
-#[cfg(target_os = "macos")]
 use tauri::AppHandle;
 
 /// Show a message with an "OK" button and wait until it is closed.
 #[cfg(target_os = "macos")]
-pub(crate) async fn tell(level: MessageLevel, title: &str, message: &str) {
-    AsyncMessageDialog::new()
-        .set_level(level)
-        .set_title(title)
-        .set_description(message)
-        .show()
-        .await;
+pub(crate) async fn tell(app: &AppHandle, title: &str, message: &str) {
+    show(app, title, message, &["OK"]).await;
 }
 
 /// Ask something with two buttons; true when the first one was pressed.
-pub(crate) async fn ask(title: &str, message: &str, yes: &str, no: &str) -> bool {
+#[cfg(target_os = "macos")]
+pub(crate) async fn ask(app: &AppHandle, title: &str, message: &str, yes: &str, no: &str) -> bool {
+    show(app, title, message, &[yes, no]).await
+}
+
+/// Ask something with two buttons; true when the first one was pressed.
+#[cfg(target_os = "windows")]
+pub(crate) async fn ask(_app: &AppHandle, title: &str, message: &str, yes: &str, no: &str) -> bool {
+    use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult};
     let answer = AsyncMessageDialog::new()
         .set_title(title)
         .set_description(message)
@@ -34,22 +33,42 @@ pub(crate) async fn ask(title: &str, message: &str, yes: &str, no: &str) -> bool
     answer == MessageDialogResult::Custom(yes.into())
 }
 
+/// Show a message on the window in front, or by itself if there is none; true
+/// when the first button was pressed.
 #[cfg(target_os = "macos")]
-use objc2::{msg_send, rc::Retained, runtime::AnyObject, MainThreadOnly};
-#[cfg(target_os = "macos")]
-use objc2_app_kit::{NSAlert, NSComboBox, NSImage};
-#[cfg(target_os = "macos")]
-use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+async fn show(app: &AppHandle, title: &str, message: &str, buttons: &[&str]) -> bool {
+    let (sender, answer) = tokio::sync::oneshot::channel();
+    let title = title.to_owned();
+    let message = message.to_owned();
+    let buttons: Vec<String> = buttons.iter().map(ToString::to_string).collect();
+    let handle = app.clone();
+    let shown = app.run_on_main_thread(move || {
+        let mtm = MainThreadMarker::new().expect("Tauri runs this on the main thread");
+        let buttons: Vec<&str> = buttons.iter().map(String::as_str).collect();
+        let alert = alert::new(mtm, &title, &message, &buttons);
+        let answer = move |yes| {
+            let _ = sender.send(yes);
+        };
+        match window::front(&handle).and_then(|window| window::ns_window(&window).ok()) {
+            Some(window) => alert::show_on(&alert, &window, answer),
+            None => answer(alert::run(&alert)),
+        }
+    });
+    if let Err(e) = shown {
+        tracing::warn!(target: "hook", "[dialog] could not be shown: {e}");
+    }
+    answer.await.unwrap_or(false)
+}
 
-/// `NSAlertFirstButtonReturn` — AppKit return code for "OK" (the first
-/// button we add). Explicit constant because objc2-app-kit doesn't re-export
-/// the named constant for our active feature set; `1000` is documented in
-/// `<AppKit/NSAlert.h>` and stable since macOS 10.9. Typed as the platform
-/// `NSInteger` (which `NSModalResponse` is just a type alias for) so the
-/// equality compare against `runModal()`'s return value type-checks without
-/// a cast.
 #[cfg(target_os = "macos")]
-const NS_ALERT_FIRST_BUTTON_RETURN: isize = 1000;
+use objc2::{rc::Retained, MainThreadOnly};
+#[cfg(target_os = "macos")]
+use objc2_app_kit::NSComboBox;
+#[cfg(target_os = "macos")]
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+
+#[cfg(target_os = "macos")]
+use crate::{alert, window};
 
 /// Frame width / height of the accessory `NSComboBox`. 500pt is wide enough
 /// to show realistic URLs (deep paths, query strings, OAuth callbacks)
@@ -67,14 +86,6 @@ const ACCESSORY_FIELD_H: f64 = 28.0;
 /// the dropdown doesn't dominate the alert vertically.
 #[cfg(target_os = "macos")]
 const COMBOBOX_VISIBLE_ITEMS: isize = 8;
-
-/// SF Symbol used as the alert icon. Replaces the default app-bundle icon
-/// (the blue Pouch.app folder badge) which is loud and off-topic for a
-/// "type a URL" prompt — `globe` reads as a generic, neutral "go to a web
-/// address" affordance and matches the http(s)-only contract spelled out
-/// in the informative text. Available on macOS 11+ (SF Symbols 1).
-#[cfg(target_os = "macos")]
-const ALERT_ICON_SYMBOL: &str = "globe";
 
 /// Prompt the user for a URL and, on OK with a valid http(s) URL, open it
 /// as an additional `WebviewWindow`. Bound to `File → New Window` (Cmd+N).
@@ -157,83 +168,20 @@ pub fn prompt_initial_url() -> Option<String> {
 #[cfg(target_os = "macos")]
 fn prompt_url_via_alert(title: &str, info: &str) -> Option<String> {
     let mtm = MainThreadMarker::new()?;
-    let title_ns = NSString::from_str(title);
-    let info_ns = NSString::from_str(info);
-    unsafe {
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&title_ns);
-        alert.setInformativeText(&info_ns);
+    let alert = alert::new(mtm, title, info, &["Open", "Cancel"]);
+    alert::set_symbol(&alert, "globe");
 
-        // Replace the default app-bundle icon (loud blue Pouch folder
-        // badge) with a neutral SF Symbol that reads as "go to a web
-        // address". Falls through to the AppKit default icon if the symbol
-        // isn't available (macOS < 11 — SF Symbols shipped in macOS 11).
-        let symbol = NSString::from_str(ALERT_ICON_SYMBOL);
-        let a11y = ns_string!("URL");
-        if let Some(icon) =
-            NSImage::imageWithSystemSymbolName_accessibilityDescription(&symbol, Some(a11y))
-        {
-            alert.setIcon(Some(&icon));
-        }
-
-        // Editable combobox: behaves like an `NSTextField` for typing
-        // (same defaults — editable, single-line, bezeled — because
-        // `NSComboBox` inherits from `NSTextField`) but exposes a dropdown
-        // chevron showing the user's recent URLs as quick-pick rows.
-        let field_frame = NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(ACCESSORY_FIELD_W, ACCESSORY_FIELD_H),
-        );
-        let combobox: Retained<NSComboBox> =
-            NSComboBox::initWithFrame(NSComboBox::alloc(mtm), field_frame);
-        combobox.setNumberOfVisibleItems(COMBOBOX_VISIBLE_ITEMS);
-
-        // Populate the dropdown with the persisted history (most-recent
-        // first — see `recent::urls`). Each
-        // `addItemWithObjectValue:` call takes any `id` (Objective-C
-        // object reference); we pass `NSString`s, the natural object value
-        // for a URL-typed combobox. We hold the `NSString`s in a `Vec` so
-        // the AppKit retain count is the only thing keeping them alive
-        // after the call returns — the locals would otherwise drop at the
-        // end of each loop iteration before AppKit could observe the
-        // strings. (Each `addItemWithObjectValue:` retains internally, so
-        // the `Vec` could in principle drop before `runModal`; keeping it
-        // until the end of the unsafe block is the conservatively-safe
-        // choice and costs nothing.)
-        let recent = crate::recent::urls();
-        let _ns_recent: Vec<Retained<NSString>> = recent
-            .iter()
-            .map(|url| {
-                let ns = NSString::from_str(url);
-                combobox.addItemWithObjectValue(&ns);
-                ns
-            })
-            .collect();
-
-        // `setAccessoryView:` takes `Option<&NSView>`. `NSComboBox` →
-        // `NSTextField` → `NSControl` → `NSView`, so the upcast goes
-        // through objc2's `Deref` chain just like the previous
-        // `NSTextField` accessory did.
-        alert.setAccessoryView(Some(&combobox));
-
-        // First button = "Open" → bound to NS_ALERT_FIRST_BUTTON_RETURN
-        // (1000). Second = "Cancel" → bound to NSAlertSecondButtonReturn
-        // (1001) and gets the Escape key equivalent automatically because
-        // its title is exactly "Cancel" (AppKit convention).
-        let _: Retained<AnyObject> = msg_send![&*alert, addButtonWithTitle: ns_string!("Open")];
-        let _: Retained<AnyObject> = msg_send![&*alert, addButtonWithTitle: ns_string!("Cancel")];
-
-        // `runModal` returns `NSModalResponse` (a typedef for `NSInteger` /
-        // Rust `isize`); compare directly against the OK return code.
-        let response = alert.runModal();
-        if response != NS_ALERT_FIRST_BUTTON_RETURN {
-            return None;
-        }
-
-        // `stringValue` is inherited from `NSTextField` — returns whatever
-        // the user typed (or selected from the dropdown, which AppKit
-        // copies into the field on selection).
-        let value: Retained<NSString> = combobox.stringValue();
-        Some(value.to_string())
+    let frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(ACCESSORY_FIELD_W, ACCESSORY_FIELD_H),
+    );
+    let combobox: Retained<NSComboBox> = NSComboBox::initWithFrame(NSComboBox::alloc(mtm), frame);
+    combobox.setNumberOfVisibleItems(COMBOBOX_VISIBLE_ITEMS);
+    for url in crate::recent::urls() {
+        // SAFETY: a combo box without a formatter takes any string.
+        unsafe { combobox.addItemWithObjectValue(&NSString::from_str(&url)) };
     }
+    alert.setAccessoryView(Some(&combobox));
+
+    alert::run(&alert).then(|| combobox.stringValue().to_string())
 }

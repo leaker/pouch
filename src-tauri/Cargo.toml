@@ -18,11 +18,6 @@ tauri-build = "2"
 
 [dependencies]
 tauri = { version = "2", features = ["devtools", "macos-proxy"] }
-# Native message boxes (`src/dialog.rs`). Not `tauri-plugin-dialog`, which
-# wraps this crate: that plugin also replaces `alert()` and `confirm()` in
-# every page with calls that Pouch's pages may not make, so `confirm()` returned
-# a promise and always counted as "yes".
-rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 # Semantic version parser used by the Windows updater path
 # (`src/updater.rs`) to compare `CARGO_PKG_VERSION` against the `version`
 # field of the GitHub-hosted `latest.json` manifest. macOS goes through
@@ -61,6 +56,11 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 # Versions aligned with what wry / tauri 2.x already pull in via the current
 # Cargo.lock to avoid multiple-versions conflicts.
 [target.'cfg(target_os = "windows")'.dependencies]
+# Message boxes (`src/dialog.rs`). Not `tauri-plugin-dialog`, which wraps this
+# crate: that plugin also replaces `alert()` and `confirm()` in every page with
+# calls that Pouch's pages may not make, so `confirm()` returned a promise and
+# always counted as "yes".
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 # Copies `scoop update pouch` to the clipboard from the update notice.
 arboard = { version = "3", default-features = false }
 webview2-com = "0.39"

@@ -35,7 +35,6 @@
 use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Imp, Sel};
@@ -228,28 +227,8 @@ thread_local! {
     static SPINNERS: RefCell<HashMap<String, Retained<NSProgressIndicator>>> = RefCell::new(HashMap::new());
 }
 
-/// Install the titlebar accessory on `ns_window_ptr` for the given window
-/// label. Idempotent across calls but typically only invoked once per
-/// window from `lib.rs::setup` (or the New Window dialog).
-///
-/// # Safety
-///
-/// `ns_window_ptr` MUST be a valid `NSWindow *` (autoreleased — we treat
-/// it as a borrow). Tauri's `WebviewWindow::ns_window()` is the only
-/// caller path we wire up.
-unsafe fn install_on_ns_window(
-    ns_window_ptr: *mut c_void,
-    mtm: MainThreadMarker,
-    label: &str,
-    loading: bool,
-) {
-    if ns_window_ptr.is_null() {
-        tracing::warn!(target: "hook", "[titlebar] ns_window pointer was null; skipping");
-        return;
-    }
-    // Borrow the autoreleased NSWindow — do NOT take ownership; Tauri's
-    // autorelease pool drains it after `setup` returns.
-    let window: &NSWindow = unsafe { &*(ns_window_ptr as *mut NSWindow) };
+/// Install the titlebar accessory on `window`, which Tauri knows as `label`.
+fn install_on_ns_window(window: &NSWindow, mtm: MainThreadMarker, label: &str, loading: bool) {
     add_toolbar(window, mtm);
 
     // One handler instance per window — held in `HANDLERS` for process
@@ -650,10 +629,8 @@ pub fn install_titlebar_accessory(window: &WebviewWindow, loading: bool) -> taur
     });
 
     let label = window.label().to_string();
-    let ns_window = window.ns_window()?;
-    // SAFETY: Tauri's contract on `ns_window()` returns a valid autoreleased
-    // NSWindow pointer; we borrow it without taking ownership.
-    unsafe { install_on_ns_window(ns_window, mtm, &label, loading) };
+    let ns_window = crate::window::ns_window(window)?;
+    install_on_ns_window(&ns_window, mtm, &label, loading);
 
     // Wire `WindowEvent::Destroyed` to drop the per-window retains we just
     // stashed in the thread-local maps. Without this, closing a non-final

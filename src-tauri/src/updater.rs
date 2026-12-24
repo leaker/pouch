@@ -44,8 +44,6 @@
 //! disabling `auto_check` on Windows means **no checks at all**: there
 //! is no menu fallback to trigger one manually.
 
-#[cfg(target_os = "macos")]
-use rfd::MessageLevel;
 use tauri::AppHandle;
 #[cfg(target_os = "macos")]
 use tauri_plugin_updater::UpdaterExt;
@@ -96,8 +94,7 @@ pub async fn check_silent(app: AppHandle) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = app;
-        check_silent_windows().await;
+        check_silent_windows(&app).await;
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -155,7 +152,7 @@ pub async fn check_interactive(app: AppHandle) {
             "This build does not support auto-update.\n\n\
              Download the latest release from:\n{RELEASES_URL}"
         );
-        dialog::tell(MessageLevel::Info, "Auto-update unavailable", &message).await;
+        dialog::tell(&app, "Auto-update unavailable", &message).await;
         return;
     }
 
@@ -172,7 +169,7 @@ async fn check_interactive_macos(app: AppHandle) {
         Err(e) => {
             warn!(target: "hook", "[updater] updater plugin not available: {e}");
             let message = format!("Updater plugin not available:\n{e}");
-            dialog::tell(MessageLevel::Error, "Update check failed", &message).await;
+            dialog::tell(&app, "Update check failed", &message).await;
             return;
         }
     };
@@ -183,7 +180,7 @@ async fn check_interactive_macos(app: AppHandle) {
         }
         Ok(None) => {
             dialog::tell(
-                MessageLevel::Info,
+                &app,
                 "No update available",
                 "You are running the latest version of Pouch.",
             )
@@ -200,6 +197,7 @@ async fn check_interactive_macos(app: AppHandle) {
             // with an "Open release page" escape hatch.
             warn!(target: "hook", "[updater] interactive check failed: {e}");
             let proceed = dialog::ask(
+                &app,
                 "Update check failed",
                 "Could not check for updates right now. Try again later or visit the releases page.",
                 "Open release page",
@@ -227,7 +225,7 @@ fn open_releases_page() {
 /// available. Failures (network, parse, semver) log at warn and bail —
 /// the user is never bothered.
 #[cfg(target_os = "windows")]
-async fn check_silent_windows() {
+async fn check_silent_windows(app: &AppHandle) {
     let Some(latest_version) = fetch_latest_version().await else {
         return;
     };
@@ -248,7 +246,7 @@ async fn check_silent_windows() {
         target: "hook",
         "[updater] silent check: new version v{latest} available (current v{current})"
     );
-    prompt_windows_update(latest_version).await;
+    prompt_windows_update(app, latest_version).await;
 }
 
 /// Helper: parse a string to `semver::Version`, log at warn on failure
@@ -350,12 +348,12 @@ async fn fetch_latest_version() -> Option<String> {
 /// Both flows END at the dialog. Pouch never downloads or installs the
 /// new build itself on Windows.
 #[cfg(target_os = "windows")]
-async fn prompt_windows_update(version: String) {
+async fn prompt_windows_update(app: &AppHandle, version: String) {
     let title = "Update available";
 
     if is_scoop_install() {
         let message = format!("Pouch v{version} is available. Update with:\n\nscoop update pouch");
-        if dialog::ask(title, &message, "Copy command", "Later").await {
+        if dialog::ask(app, title, &message, "Copy command", "Later").await {
             let copied = arboard::Clipboard::new()
                 .and_then(|mut clipboard| clipboard.set_text("scoop update pouch"));
             if let Err(e) = copied {
@@ -373,7 +371,7 @@ async fn prompt_windows_update(version: String) {
     } else {
         let message =
             format!("Pouch v{version} is available. Download the latest release from GitHub.");
-        if dialog::ask(title, &message, "Open release page", "Later").await {
+        if dialog::ask(app, title, &message, "Open release page", "Later").await {
             open_releases_page();
         } else {
             info!(target: "hook", "[updater] user deferred v{version} (portable)");
@@ -416,7 +414,7 @@ async fn prompt_and_install(app: &AppHandle, update: tauri_plugin_updater::Updat
     };
 
     let title = format!("Update to v{version}");
-    if !dialog::ask(&title, &message, "Update", "Later").await {
+    if !dialog::ask(app, &title, &message, "Update", "Later").await {
         // No skipped-version persistence yet (would need a kv helper on
         // top of `storage.rs`); for now the user gets prompted again on
         // the next launch / next interactive check. See the TODO at the
@@ -450,7 +448,7 @@ async fn prompt_and_install(app: &AppHandle, update: tauri_plugin_updater::Updat
         .await
     {
         warn!(target: "hook", "[updater] download/install failed: {e}");
-        dialog::tell(MessageLevel::Error, "Update failed", &e.to_string()).await;
+        dialog::tell(app, "Update failed", &e.to_string()).await;
         return;
     }
 

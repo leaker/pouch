@@ -383,10 +383,8 @@ fn beside(
 /// inner size, which includes the title bar: the web view reaches underneath.
 #[cfg(target_os = "macos")]
 fn page_size(window: &WebviewWindow) -> Option<LogicalSize<f64>> {
-    let window = window.ns_window().ok()?.cast::<objc2_app_kit::NSWindow>();
-    // SAFETY: this window's live NSWindow, on the main thread, where Pouch
-    // opens windows and Tauri reports their events.
-    let size = unsafe { window.as_ref()? }.contentLayoutRect().size;
+    let window = crate::window::ns_window(window).ok()?;
+    let size = window.contentLayoutRect().size;
     Some(LogicalSize::new(size.width, size.height))
 }
 

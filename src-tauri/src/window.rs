@@ -8,6 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{NSApplication, NSWindow};
+#[cfg(target_os = "macos")]
+use objc2_foundation::MainThreadMarker;
 use tauri::webview::{NewWindowFeatures, NewWindowResponse, PageLoadEvent, PageLoadPayload};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 use url::Url;
@@ -164,6 +170,29 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
         builder = builder.initialization_script_for_all_frames(script);
     }
     builder
+}
+
+/// The window in front. That is the one a menu command or a message is meant
+/// for, whether or not Pouch is the active app.
+#[cfg(target_os = "macos")]
+pub(crate) fn front(app: &AppHandle) -> Option<WebviewWindow> {
+    let windows = app.webview_windows();
+    let in_front = MainThreadMarker::new().and_then(|mtm| {
+        let ordered = NSApplication::sharedApplication(mtm).orderedWindows();
+        ordered.iter().find_map(|front| {
+            let mut windows = windows.values();
+            windows.find(|window| ns_window(window).is_ok_and(|window| window == front))
+        })
+    });
+    // Minimised windows are not in the list.
+    in_front.or_else(|| windows.values().next()).cloned()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn ns_window(window: &WebviewWindow) -> tauri::Result<Retained<NSWindow>> {
+    let window = window.ns_window()?.cast();
+    // SAFETY: Tauri returns the live NSWindow of its window.
+    unsafe { Retained::retain(window) }.ok_or(tauri::Error::WindowNotFound)
 }
 
 /// The titlebar buttons, and what wry leaves out of its web view.
