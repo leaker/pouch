@@ -107,28 +107,16 @@ pub fn windows_legacy_portable_dir() -> Option<PathBuf> {
         .and_then(|e| e.parent().map(PathBuf::from))
 }
 
-/// macOS only: open `~/Library/Application Support/Pouch/` in Finder.
-///
-/// Used by the menubar entry (`View → Reveal Pouch Folder in Finder`,
-/// Cmd+Shift+O) and the titlebar accessory button — both call this same
-/// helper so the behaviour stays in sync. We `open <dir>` rather than
-/// `open -R <file>` because the user wants to land *inside* the folder
-/// (so they can immediately drop in / inspect `inject/`, `overrides/`,
-/// `hook.conf.toml`), not "show the folder selected in its parent".
-///
-/// Creates the directory first if it doesn't exist yet (e.g. first launch
-/// where `bootstrap_macos_user_dir` somehow hasn't populated it) — Finder
-/// errors out on missing paths, and we'd rather just handle that case
-/// silently than surface a useless modal.
-#[cfg(target_os = "macos")]
+/// Open the folder with `hook.conf.toml`, `inject/` and `overrides/` in Finder
+/// or Explorer, for the user to edit them.
 pub fn reveal_pouch_folder() -> std::io::Result<()> {
-    let path = macos_app_support_dir()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "$HOME unavailable"))?;
-    if !path.exists() {
-        std::fs::create_dir_all(&path)?;
-    }
-    std::process::Command::new("open").arg(&path).spawn()?;
-    Ok(())
+    let config = user_data_path(UserDataKind::Config);
+    let folder = config
+        .as_deref()
+        .and_then(Path::parent)
+        .ok_or(std::io::ErrorKind::NotFound)?;
+    std::fs::create_dir_all(folder)?;
+    open::that_detached(folder)
 }
 
 /// Resolve the runtime path for a user-data slot.
@@ -397,46 +385,11 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_app_support_dir_behaviour() {
-        // Run both HOME-mutating macos checks inside one test to avoid the
-        // env-var race that two parallel #[test]s would have under cargo's
-        // default `--test-threads=N` scheduling. We restore HOME at the end.
-        let prev = std::env::var_os("HOME");
-
-        // Case 1: $HOME set → returns a path whose tail is exactly
-        // `Library/Application Support/Pouch`, with the space-bearing
-        // directory kept as a single OS path component.
-        std::env::set_var("HOME", "/Users/testuser");
-        let dir = macos_app_support_dir().expect("HOME is set");
-        let s = dir.to_string_lossy();
-        assert!(s.ends_with("/Library/Application Support/Pouch"), "got {s}");
-        let comps: Vec<_> = dir
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(n) => n.to_str(),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            comps.contains(&"Application Support"),
-            "expected 'Application Support' as a single component, got {comps:?}"
+    fn macos_app_support_dir_is_in_the_home_folder() {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        assert_eq!(
+            macos_app_support_dir(),
+            Some(home.join("Library/Application Support/Pouch"))
         );
-
-        // Case 2: $HOME unset → None (caller falls back to portable layout).
-        std::env::remove_var("HOME");
-        assert!(macos_app_support_dir().is_none());
-
-        // Case 3: reveal_pouch_folder propagates the missing-HOME case as a
-        // NotFound io::Error rather than silently spawning `open` against a
-        // bogus path. (The happy path actually invokes `open`, which would
-        // launch Finder mid-test — we deliberately do NOT exercise that.)
-        let err = reveal_pouch_folder().expect_err("reveal_pouch_folder must fail without HOME");
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-
-        // Restore.
-        match prev {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
     }
 }

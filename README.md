@@ -70,7 +70,7 @@ For users without Homebrew or Scoop, grab the latest build from the [releases pa
 On launch Pouch reads `hook.conf.toml` and opens every URL listed in `startup_urls` as its own window. The default config opens `https://www.leelib.com` — replace it with the site you actually want.
 
 - **macOS**: if `startup_urls` is empty Pouch pops a native prompt asking for a URL. The first time you run Pouch you'll also get a one-shot system prompt asking to trust a local certificate (so Pouch can view and modify HTTPS traffic).
-- **Windows**: if `startup_urls` is empty Pouch logs a warning and waits — populate the file and relaunch.
+- **Windows**: if `startup_urls` is empty Pouch says so and offers to open the folder with the file. Add an address, then start Pouch again.
 
 Press **F12** any time to open DevTools. On macOS, the right side of the title bar carries three shortcut buttons — reveal the Pouch data folder in Finder, reload from config (`Cmd+R`), toggle DevTools (`F12`) — and `Cmd+N` opens a "new window" prompt with a URL combobox that remembers recent destinations.
 
@@ -91,7 +91,7 @@ A fully-commented default is seeded on first launch and never overwritten — op
 
 ### Fields at a glance
 
-- `startup_urls` — URLs to open at launch. The first entry becomes the main window; each additional entry opens as its own extra window with shared cookies and storage.
+- `startup_urls` — the addresses to open at launch, a window for each. The windows share cookies and storage. You can leave out `https://` (`example.com`); a server on your computer or local network then opens with `http` (`localhost:3000`).
 - `window_dimensions` — `"inherit"` (default; restore last session's geometry), `"default"` (1280×960), `"maximized"`, `"fullscreen"`, or `{ width = 1600, height = 1000 }`.
 - `ignore_urls` — URL patterns Pouch passes through without caching. Useful for analytics endpoints, font CDNs, or anything you don't want sitting in `overrides/`. Four match modes:
   - `suffix` — host suffix including the apex (`{ suffix = "gstatic.com" }` matches both `gstatic.com` and `fonts.gstatic.com`).

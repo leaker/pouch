@@ -8,11 +8,12 @@
 //! Requests are intercepted by the proxy on macOS (`mitm`) and by a WebView2
 //! handler on Windows ([`hook::platform`]).
 
+mod address;
 #[cfg(target_os = "macos")]
 mod alert;
 pub mod bootstrap;
 pub mod cache_store;
-pub mod config;
+mod config;
 pub mod dialog;
 mod geometry;
 pub mod hook;
@@ -21,6 +22,8 @@ pub mod inject;
 pub mod migrate;
 #[cfg(target_os = "macos")]
 mod mitm;
+#[cfg(target_os = "macos")]
+mod prompt;
 #[cfg(target_os = "macos")]
 mod recent;
 pub mod storage;
@@ -36,9 +39,7 @@ mod window;
 use tauri::menu::{
     AboutMetadata, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
 };
-#[cfg(target_os = "macos")]
-use tauri::AppHandle;
-use tauri::Manager;
+use tauri::{AppHandle, Manager};
 
 use std::time::Duration;
 
@@ -68,12 +69,8 @@ const MENU_ID_OPEN_DEVTOOLS: &str = "pouch.open_devtools";
 #[cfg(target_os = "macos")]
 const MENU_ID_CHECK_FOR_UPDATES: &str = "pouch.check_for_updates";
 
-/// Menu item id for the macOS-only "File → New Window" entry (Cmd+N). Pops
-/// up a native `NSAlert` text-input prompt asking for a URL and, on OK,
-/// opens that URL as an additional `WebviewWindow` sharing cookies / cache
-/// with the main window. macOS-only because the prompt UI is hand-rolled
-/// against `NSAlert` + `NSTextField`; Windows would need a separate
-/// implementation that we don't currently ship.
+/// Menu item id for the macOS-only "File → New Window" entry (Cmd+N); see
+/// [`prompt::new_window`]. Windows has no menu to put it in.
 #[cfg(target_os = "macos")]
 const MENU_ID_NEW_WINDOW: &str = "pouch.new_window";
 
@@ -273,10 +270,8 @@ pub fn run() {
             if event.id() == MENU_ID_RELOAD {
                 reload_from_config(app);
             }
-            // File → New Window: pop a native NSAlert prompt for a URL
-            // and open it as an additional `WebviewWindow`.
             if event.id() == MENU_ID_NEW_WINDOW {
-                dialog::show_new_window_dialog(app);
+                prompt::new_window(app);
             }
             // "Check for Updates…" — macOS-only; Windows has no manual
             // entry (the silent startup + 24h background check is the
@@ -315,7 +310,7 @@ pub fn run() {
             let cfg = config::load();
             tracing::info!(
                 target: "hook",
-                "[startup] startup_urls = {} entrie(s)",
+                "[startup] {} startup address(es)",
                 cfg.startup_urls.len()
             );
             tracing::info!(
@@ -366,119 +361,20 @@ pub fn run() {
             app.manage(window::Settings::new(cfg.window_dimensions, dispatcher));
             app.manage(geometry::Memory::load());
 
-            // 3. Open a window for every address in `cfg.startup_urls`.
-            //
-            //    Empty resolved list → prompt the user via NSAlert for a
-            //    single URL. Cancel exits the process. Windows has no prompt
-            //    (`dialog::prompt_initial_url` is macOS-only) and exits too.
-            if cfg.startup_urls.is_empty() {
-                let entered = {
-                    #[cfg(target_os = "macos")]
-                    {
-                        dialog::prompt_initial_url()
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        tracing::warn!(
-                            target: "hook",
-                            "[startup] startup_urls is empty and NSAlert prompt is macOS-only; \
-                             populate hook.conf.toml -> startup_urls to launch on non-macOS."
-                        );
-                        None::<String>
+            // 3. Open a window for every address in the config file.
+            for url in cfg.startup_urls {
+                if let Err(e) = window::open(app.handle(), url) {
+                    tracing::error!(target: "hook", "[startup] no window: {e}");
+                }
+            }
+            if app.webview_windows().is_empty() {
+                match first_address(app.handle()) {
+                    Some(url) => window::open(app.handle(), url)?,
+                    None => {
+                        tracing::info!(target: "hook", "[startup] no address to open; exiting");
+                        std::process::exit(0)
                     }
                 };
-                let Some(raw) = entered else {
-                    tracing::info!(
-                        target: "hook",
-                        "[startup] no URL provided; exiting"
-                    );
-                    std::process::exit(0);
-                };
-                let trimmed = raw.trim();
-                let url: url::Url = trimmed.parse().map_err(|e| {
-                    tracing::error!(
-                        target: "hook",
-                        "[startup] entered URL {:?} did not parse: {}",
-                        trimmed, e
-                    );
-                    tauri::Error::InvalidUrl(e)
-                })?;
-                if url.scheme() != "http" && url.scheme() != "https" {
-                    tracing::error!(
-                        target: "hook",
-                        "[startup] entered URL is not http(s); exiting: {}",
-                        url
-                    );
-                    std::process::exit(0);
-                }
-                window::open(app.handle(), url)?;
-            } else {
-                for (i, url_str) in cfg.startup_urls.iter().enumerate() {
-                    // We pre-validated http(s) prefix at config load time,
-                    // but `url::Url::parse` can still reject malformed
-                    // values (e.g. `https://`). Skip those with a warn
-                    // rather than crashing the whole launch.
-                    let url: url::Url = match url_str.parse() {
-                        Ok(u) => u,
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "hook",
-                                "[startup] startup_urls[{}] parse failed for {:?}: {}",
-                                i, url_str, e
-                            );
-                            continue;
-                        }
-                    };
-                    if let Err(e) = window::open(app.handle(), url) {
-                        tracing::error!(target: "hook", "[startup] no window: {e}");
-                    }
-                }
-
-                // Defensive: if every entry failed parsing above, we never
-                // built a window. Fall through to the prompt path so the user
-                // can rescue the launch instead of staring at a dockless
-                // background process.
-                if app.webview_windows().is_empty() {
-                    tracing::warn!(
-                        target: "hook",
-                        "[startup] startup_urls had entries but none parsed; prompting user"
-                    );
-                    let entered = {
-                        #[cfg(target_os = "macos")]
-                        {
-                            dialog::prompt_initial_url()
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            None::<String>
-                        }
-                    };
-                    let Some(raw) = entered else {
-                        tracing::info!(
-                            target: "hook",
-                            "[startup] no URL provided; exiting"
-                        );
-                        std::process::exit(0);
-                    };
-                    let trimmed = raw.trim();
-                    let url: url::Url = trimmed.parse().map_err(|e| {
-                        tracing::error!(
-                            target: "hook",
-                            "[startup] entered URL {:?} did not parse: {}",
-                            trimmed, e
-                        );
-                        tauri::Error::InvalidUrl(e)
-                    })?;
-                    if url.scheme() != "http" && url.scheme() != "https" {
-                        tracing::error!(
-                            target: "hook",
-                            "[startup] entered URL is not http(s); exiting: {}",
-                            url
-                        );
-                        std::process::exit(0);
-                    }
-                    window::open(app.handle(), url)?;
-                }
             }
 
             // 4. Silent update check ~5s after startup, then every 24h
@@ -532,6 +428,30 @@ pub fn run() {
             std::process::exit(1);
         }
     }
+}
+
+/// The config file names no address that opens, so ask for one.
+#[cfg(target_os = "macos")]
+fn first_address(_app: &AppHandle) -> Option<url::Url> {
+    prompt::welcome()
+}
+
+/// The config file names no address that opens, so say what to do about it.
+#[cfg(target_os = "windows")]
+fn first_address(app: &AppHandle) -> Option<url::Url> {
+    let open_folder = tauri::async_runtime::block_on(dialog::ask(
+        app,
+        "Pouch has no page to open",
+        "Add the address of a website to \"startup_urls\" in hook.conf.toml, then start Pouch again.",
+        "Open Folder",
+        "Close",
+    ));
+    if open_folder {
+        if let Err(e) = util::reveal_pouch_folder() {
+            tracing::warn!(target: "hook", "[startup] the folder did not open: {e}");
+        }
+    }
+    None
 }
 
 /// Reload by restarting the application. `hook.conf.toml` and

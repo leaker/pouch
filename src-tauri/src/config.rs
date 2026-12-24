@@ -11,14 +11,13 @@
 //! candidate; Pouch should always boot successfully even with no config
 //! present (an earlier internal design called for panic-on-missing, but this
 //! was relaxed to "log + fall through" so Pouch runs out of the box after a
-//! clone — and an empty resolved `startup_urls` list is handled at startup
-//! by prompting the user for a URL via `NSAlert`; see `lib.rs::run`).
+//! clone; what happens without an address to open is up to `lib.rs::run`).
 //!
 //! Schema note: as of v1.1, the per-window URL fields `target_url` (single)
 //! and `windows` (array) have been **unified** into a single `startup_urls`
-//! array — first entry becomes the main window, the rest become extra
-//! windows. This is a hard schema break with no deprecation alias; users
-//! upgrading from v1.0.x must migrate their config by hand.
+//! array, one window per entry. This is a hard schema break with no
+//! deprecation alias; users upgrading from v1.0.x must migrate their config by
+//! hand.
 //!
 //! Format note: as of v2.0.0, the user-facing config file has moved from
 //! `hook.config.json` to `hook.conf.toml`. The schema is unchanged (TOML maps
@@ -32,39 +31,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+use url::Url;
 
+use crate::address;
 use crate::hook::ignore_filter::IgnoreEntry;
 use crate::util::{pretty_path, user_data_path, UserDataKind};
 
-/// Runtime configuration injected as a Tauri `State`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Config {
-    /// Resolved list of URLs to open at startup. The first entry becomes the
-    /// main `"main"`-labelled window; subsequent entries become extra windows
-    /// labelled by [`crate::dialog::next_window_label`]. All entries are
-    /// guaranteed to be valid http(s) URL **strings** at this point —
-    /// non-http(s) entries are dropped at load time with a `warn` log
-    /// (per-entry URL parsing for window creation still happens at use site
-    /// in `lib.rs::run`). Empty when the TOML omits the field, supplies an
-    /// empty value, supplies `[]`, or every entry was dropped as invalid;
-    /// the startup path then prompts the user via `NSAlert`.
-    #[serde(default)]
-    pub startup_urls: Vec<String>,
-    /// Resolved window dimensions (never `Option` — defaults to
-    /// [`WindowDimensions::default`] when missing from the file).
-    #[serde(default)]
-    pub window_dimensions: WindowDimensions,
+/// What the config file says, with defaults for what it leaves out.
+#[derive(Debug, Default)]
+pub(crate) struct Config {
+    /// The addresses to open at startup, a window for each. Those that cannot
+    /// be opened are left out.
+    pub(crate) startup_urls: Vec<Url>,
+    pub(crate) window_dimensions: WindowDimensions,
 }
 
 /// On-disk schema for `hook.conf.toml`. Kept separate from `Config` so
 /// future fields can be optional in the file but always-resolved at runtime.
 #[derive(Debug, Deserialize)]
 struct ConfigFile {
-    /// Optional list of URLs to open at startup. First entry becomes the
-    /// main window, subsequent entries become extra windows. Each entry must
-    /// be http(s); non-http(s) / unparseable entries are dropped with a warn
-    /// at load time. Missing / empty all mean "prompt the user via NSAlert
-    /// at startup" — see `lib.rs::run`.
+    /// The addresses to open at startup. Without any, Pouch asks for one.
     #[serde(default)]
     startup_urls: Option<Vec<String>>,
     /// Optional window dimensions. Missing → [`WindowDimensions::default`].
@@ -169,33 +155,8 @@ impl Default for WindowDimensions {
 /// replace (see [`crate::hook::ignore_filter::set_matchers`]), so the runtime
 /// Reload path simply re-invokes [`load`] to pick up edits to
 /// `hook.conf.toml` without restarting.
-pub fn load() -> Config {
-    let (startup_urls, window_dimensions) = from_config_file();
-    Config {
-        startup_urls,
-        window_dimensions,
-    }
-}
-
-fn looks_like_url(s: &str) -> bool {
-    s.starts_with("http://") || s.starts_with("https://")
-}
-
-/// Find and parse `hook.conf.toml`, returning:
-/// - the resolved list of startup URLs (filtered to valid http(s) URLs only,
-///   empty when the field is missing/empty or every candidate failed to
-///   parse),
-/// - the resolved `WindowDimensions` (defaulted when missing or when no
-///   candidate parsed successfully).
-///
-/// Side-effect: when a candidate parses, also installs any `ignore_urls` rules
-/// into the global matcher set (see `hook::ignore_filter::set_matchers`),
-/// atomically replacing whatever was previously installed (so a Reload
-/// re-read picks up additions / removals / edits).
-fn from_config_file() -> (Vec<String>, WindowDimensions) {
-    let mut window_dimensions = WindowDimensions::default();
-    let mut startup_urls: Vec<String> = Vec::new();
-
+pub(crate) fn load() -> Config {
+    let mut config = Config::default();
     warn_if_legacy_json_present();
 
     for candidate in candidate_config_paths() {
@@ -237,31 +198,15 @@ fn from_config_file() -> (Vec<String>, WindowDimensions) {
                     // + return on this candidate so secondary paths don't
                     // clobber the already-installed values.
                     if let Some(w) = parsed.window_dimensions {
-                        window_dimensions = w;
+                        config.window_dimensions = w;
                     }
-                    if let Some(entries) = parsed.startup_urls {
-                        for entry in entries {
-                            if looks_like_url(&entry) {
-                                startup_urls.push(entry);
-                            } else {
-                                warn!(
-                                    target: "hook",
-                                    "[config] {} startup_urls entry is not an http(s) URL; skipping: {:?}",
-                                    pretty_path(&candidate).display(),
-                                    entry
-                                );
-                            }
-                        }
-                        if !startup_urls.is_empty() {
-                            info!(
-                                target: "hook",
-                                "[config] {} startup_urls = {} entrie(s)",
-                                pretty_path(&candidate).display(),
-                                startup_urls.len()
-                            );
+                    for typed in parsed.startup_urls.unwrap_or_default() {
+                        match address::parse(&typed) {
+                            Ok(url) => config.startup_urls.push(url),
+                            Err(e) => warn!(target: "hook", "[config] startup_urls: {e}"),
                         }
                     }
-                    return (startup_urls, window_dimensions);
+                    return config;
                 }
                 Err(e) => warn!(
                     target: "hook",
@@ -281,7 +226,7 @@ fn from_config_file() -> (Vec<String>, WindowDimensions) {
             ),
         }
     }
-    (startup_urls, window_dimensions)
+    config
 }
 
 /// All locations we will try, in priority order.
@@ -348,15 +293,6 @@ pub fn is_updater_auto_check_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn looks_like_url_accepts_http_and_https() {
-        assert!(looks_like_url("http://example.com/"));
-        assert!(looks_like_url("https://example.com/"));
-        assert!(!looks_like_url("ftp://example.com/"));
-        assert!(!looks_like_url("example.com"));
-        assert!(!looks_like_url(""));
-    }
 
     #[test]
     fn config_file_parses_startup_urls() {

@@ -25,18 +25,15 @@
 # =============================================================================
 
 # -----------------------------------------------------------------------------
-# startup_urls: list of URLs to open at launch.
+# startup_urls: the addresses to open at launch, a window for each.
 # -----------------------------------------------------------------------------
-# - The first valid entry becomes the main window (label = "main").
-# - Each subsequent entry becomes its own additional window with shared
-#   cookies / cache and an independent webview lifecycle.
-# - Every entry must be an http(s) URL string; non-http(s) entries are
-#   dropped at load time with a WARN log (the rest of the list is kept).
-# - Missing / null / empty list → on macOS, Pouch pops a native NSAlert
-#   ("Welcome to Pouch") asking the user for a URL; OK opens it as the main
-#   window, Cancel/Escape exits cleanly. On Windows there is no prompt UI:
-#   an empty list is logged at WARN and Pouch refuses to open a window —
-#   populate this field and relaunch.
+# - The windows share cookies, storage and cache.
+# - "https://" may be left out: "example.com". A server on this computer or on
+#   the local network then opens with http: "localhost:3000", "192.168.0.1".
+# - Only http and https addresses open. Anything else is skipped with a WARN
+#   log; the rest of the list is kept.
+# - Without an address to open, Pouch asks for one on macOS. On Windows it says
+#   so and offers to open the folder with this file.
 startup_urls = ["https://www.leelib.com"]
 
 # -----------------------------------------------------------------------------
