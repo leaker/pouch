@@ -18,12 +18,11 @@ tauri-build = "2"
 
 [dependencies]
 tauri = { version = "2", features = ["devtools", "macos-proxy"] }
-# Cross-platform message-dialog plugin. Used by the updater interactive
-# path (the existing macOS-only NSAlert in `src/dialog.rs` is for the
-# "type a URL" text-input prompt, which the updater never needs); using
-# the plugin here gives us a native dialog on Windows too without
-# duplicating `dialog.rs`'s objc2 dance for a one-shot OK/Cancel.
-tauri-plugin-dialog = "2"
+# Native message boxes (`src/dialog.rs`). Not `tauri-plugin-dialog`, which
+# wraps this crate: that plugin also replaces `alert()` and `confirm()` in
+# every page with calls that Pouch's pages may not make, so `confirm()` returned
+# a promise and always counted as "yes".
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 # Semantic version parser used by the Windows updater path
 # (`src/updater.rs`) to compare `CARGO_PKG_VERSION` against the `version`
 # field of the GitHub-hosted `latest.json` manifest. macOS goes through
@@ -38,9 +37,7 @@ serde_json = "1"
 # in the dep graph.
 toml = "1"
 # Opens the releases page in the default browser from the update dialogs.
-# Only the crate's `open_url` function is used; the plugin itself is not
-# registered (see `updater::open_releases_page`).
-tauri-plugin-opener = "2"
+open = "5"
 tokio = { version = "1", features = ["fs", "sync", "io-util", "macros", "rt-multi-thread"] }
 # `native-tls` is the system's TLS stack, the same choice as the proxy's
 # upstream connector on macOS: it reaches old servers that rustls refuses, and
@@ -64,44 +61,32 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 # Versions aligned with what wry / tauri 2.x already pull in via the current
 # Cargo.lock to avoid multiple-versions conflicts.
 [target.'cfg(target_os = "windows")'.dependencies]
-# Clipboard write for the Windows "soft" update notice — copies
-# `scoop update pouch` to the clipboard for Scoop installs. macOS uses
-# tauri-plugin-updater's full download-and-install flow and never reaches
-# this path, so the dep stays Windows-only.
-tauri-plugin-clipboard-manager = "2"
+# Copies `scoop update pouch` to the clipboard from the update notice.
+arboard = { version = "3", default-features = false }
 webview2-com = "0.39"
 # `Win32_UI_Shell` is required for `SHCreateMemStream` (used by phase H to
 # build response IStreams from owned `Vec<u8>` bodies — see hook/platform/windows.rs).
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Shell"] }
 windows-core = "0.62"
 
-# macOS-specific deps. The legacy NSURLProtocol-based interceptor was
-# removed once the MITM proxy reached parity, so the `objc2-web-kit` /
-# `block2` / `dispatch2` deps it pulled in are no longer needed; the
-# remaining objc2-* crates serve dialog / titlebar / mitm trust UI on AppKit.
+# macOS-specific deps.
 [target.'cfg(target_os = "macos")'.dependencies]
 # Downloads, verifies and installs updates (`src/updater.rs`, configured via
 # `tauri.conf.json -> plugins.updater`). Windows only shows a notice.
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
+# AppKit and WebKit bindings for the dialogs, the titlebar buttons and the
+# gaps in wry's web view (`src/webkit.rs`); the versions match wry's.
+block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = "0.3"
-# Used for dialog.rs / titlebar.rs / mitm/trust.rs entry points (NSAlert,
-# NSTitlebarAccessoryViewController, etc). Version aligned with wry's
-# transitive `objc2-app-kit 0.3.2` (see Cargo.lock — we add as a direct dep
-# so the explicit feature set below is always satisfied even if upstream
-# tao/wry stops requiring it transitively).
-objc2-app-kit = { version = "0.3", features = [
-    "NSButton",
-    "NSCell",
-    "NSComboBox",
-    "NSImage",
-    "NSProgressIndicator",
-    "NSResponder",
-    "NSView",
-    "NSViewController",
-    "NSWindow",
-    "NSTitlebarAccessoryViewController",
-    "NSLayoutConstraint",
+objc2-app-kit = "0.3"
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "WKFrameInfo",
+    "WKSecurityOrigin",
+    "WKUIDelegate",
+    "WKWebView",
+    "objc2-app-kit",
 ] }
 # MITM proxy (mitm/ module). hudsucker = HTTP/S MITM core (CONNECT
 # parsing + per-host leaf cert generation via rcgen). We explicitly pick

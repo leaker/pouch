@@ -1,34 +1,44 @@
-//! macOS-only "New Window" prompt — a native `NSAlert` carrying an
-//! `NSComboBox` accessory view that asks the user for an http(s) URL and,
-//! on OK, opens it as an additional `WebviewWindow`. The combobox dropdown
-//! lists the user's recently submitted URLs (persisted by
-//! [`crate::storage`]) so common destinations are one click away.
+//! Pouch's own dialogs.
 //!
-//! Why a hand-rolled `NSAlert` instead of `tauri-plugin-dialog`:
-//!
-//! - We're already linking `objc2-app-kit` for the titlebar accessory work
-//!   (see [`crate::titlebar`]), so the marginal cost of an `NSAlert` here
-//!   is just the few lines below — no new crate.
-//! - `tauri-plugin-dialog`'s `ask` returns yes/no; it does not surface a
-//!   text-input prompt. Adding a plugin for one screen is more dependency
-//!   churn than this is worth.
-//! - The result UI is the canonical AppKit text-input alert that every
-//!   Mac user already recognises — escape cancels, return submits — without
-//!   us reproducing keyboard handling in a webview.
-//!
-//! Module-level cfg-gate (this file is only `mod`'d into the tree on
-//! macOS — see `lib.rs`); we still keep `#[cfg(target_os = "macos")]` on
-//! the public functions so a stray non-macOS `mod dialog;` would still
-//! fail to link rather than silently ship a broken stub.
+//! - [`tell`] and [`ask`] are plain message boxes, on both platforms.
+//! - The "New Window" prompt (macOS) is a native `NSAlert` carrying an
+//!   `NSComboBox` that asks for an http(s) URL and, on OK, opens it as an
+//!   additional `WebviewWindow`. Its dropdown lists the recently submitted
+//!   URLs (persisted by [`crate::storage`]).
 
 use std::cell::OnceCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(target_os = "macos")]
+use rfd::MessageLevel;
+use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::config::{WindowDimensions, WindowDimensionsMode};
 use crate::util::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
+
+/// Show a message with an "OK" button and wait until it is closed.
+#[cfg(target_os = "macos")]
+pub(crate) async fn tell(level: MessageLevel, title: &str, message: &str) {
+    AsyncMessageDialog::new()
+        .set_level(level)
+        .set_title(title)
+        .set_description(message)
+        .show()
+        .await;
+}
+
+/// Ask something with two buttons; true when the first one was pressed.
+pub(crate) async fn ask(title: &str, message: &str, yes: &str, no: &str) -> bool {
+    let answer = AsyncMessageDialog::new()
+        .set_title(title)
+        .set_description(message)
+        .set_buttons(MessageButtons::OkCancelCustom(yes.into(), no.into()))
+        .show()
+        .await;
+    answer == MessageDialogResult::Custom(yes.into())
+}
 
 /// Tauri-managed wrapper around the optional `inject/*.js` dispatcher script
 /// built once at startup (see `inject::build_dispatcher_js`). Stored in the
@@ -466,11 +476,8 @@ pub fn open_extra_window(
                 );
             }
         }
-        if let Err(e) = crate::drag_drop::use_webkit_drag_handling(&window) {
-            tracing::warn!(
-                target: "hook",
-                "[new-window] handing drag-and-drop to WebKit failed for {label}: {e}"
-            );
+        if let Err(e) = crate::webkit::complete(&window) {
+            tracing::warn!(target: "hook", "[new-window] completing the web view failed for {label}: {e}");
         }
     }
 

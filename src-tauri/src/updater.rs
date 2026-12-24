@@ -44,11 +44,14 @@
 //! disabling `auto_check` on Windows means **no checks at all**: there
 //! is no menu fallback to trigger one manually.
 
+#[cfg(target_os = "macos")]
+use rfd::MessageLevel;
 use tauri::AppHandle;
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 #[cfg(target_os = "macos")]
 use tauri_plugin_updater::UpdaterExt;
 use tracing::{info, warn};
+
+use crate::dialog;
 
 /// URL shown in the "auto-update unavailable" dialog so users on portable
 /// `.exe` / scoop / dev builds know where to grab the next release manually.
@@ -93,7 +96,8 @@ pub async fn check_silent(app: AppHandle) {
     }
     #[cfg(target_os = "windows")]
     {
-        check_silent_windows(app).await;
+        let _ = app;
+        check_silent_windows().await;
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -147,14 +151,11 @@ pub async fn check_interactive(app: AppHandle) {
     if !is_installed_layout() {
         // Portable .app / cargo dev — no auto-update wired up for these
         // layouts. Point users at the releases page.
-        app.dialog()
-            .message(format!(
-                "This build does not support auto-update.\n\n\
-                 Download the latest release from:\n{RELEASES_URL}"
-            ))
-            .title("Auto-update unavailable")
-            .kind(MessageDialogKind::Info)
-            .show(|_| {});
+        let message = format!(
+            "This build does not support auto-update.\n\n\
+             Download the latest release from:\n{RELEASES_URL}"
+        );
+        dialog::tell(MessageLevel::Info, "Auto-update unavailable", &message).await;
         return;
     }
 
@@ -170,11 +171,8 @@ async fn check_interactive_macos(app: AppHandle) {
         Ok(u) => u,
         Err(e) => {
             warn!(target: "hook", "[updater] updater plugin not available: {e}");
-            app.dialog()
-                .message(format!("Updater plugin not available:\n{e}"))
-                .title("Update check failed")
-                .kind(MessageDialogKind::Error)
-                .show(|_| {});
+            let message = format!("Updater plugin not available:\n{e}");
+            dialog::tell(MessageLevel::Error, "Update check failed", &message).await;
             return;
         }
     };
@@ -184,11 +182,12 @@ async fn check_interactive_macos(app: AppHandle) {
             prompt_and_install(&app, update).await;
         }
         Ok(None) => {
-            app.dialog()
-                .message("You are running the latest version of Pouch.")
-                .title("No update available")
-                .kind(MessageDialogKind::Info)
-                .show(|_| {});
+            dialog::tell(
+                MessageLevel::Info,
+                "No update available",
+                "You are running the latest version of Pouch.",
+            )
+            .await;
         }
         Err(e) => {
             // Log the raw error for developer diagnostics but never
@@ -200,8 +199,7 @@ async fn check_interactive_macos(app: AppHandle) {
             // remote" — soften that to a generic try-again message
             // with an "Open release page" escape hatch.
             warn!(target: "hook", "[updater] interactive check failed: {e}");
-            let proceed = ask_dialog(
-                &app,
+            let proceed = dialog::ask(
                 "Update check failed",
                 "Could not check for updates right now. Try again later or visit the releases page.",
                 "Open release page",
@@ -216,13 +214,9 @@ async fn check_interactive_macos(app: AppHandle) {
 }
 
 /// Open the releases page in the user's default browser.
-///
-/// This calls the opener crate directly instead of registering its plugin:
-/// the plugin also adds a script to every page that takes over clicks on
-/// links, and Pouch must not change how the pages it hosts behave.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn open_releases_page() {
-    match tauri_plugin_opener::open_url(RELEASES_URL, None::<&str>) {
+    match open::that_detached(RELEASES_URL) {
         Ok(()) => info!(target: "hook", "[updater] opened {RELEASES_URL}"),
         Err(e) => warn!(target: "hook", "[updater] could not open {RELEASES_URL}: {e}"),
     }
@@ -233,7 +227,7 @@ fn open_releases_page() {
 /// available. Failures (network, parse, semver) log at warn and bail —
 /// the user is never bothered.
 #[cfg(target_os = "windows")]
-async fn check_silent_windows(app: AppHandle) {
+async fn check_silent_windows() {
     let Some(latest_version) = fetch_latest_version().await else {
         return;
     };
@@ -254,7 +248,7 @@ async fn check_silent_windows(app: AppHandle) {
         target: "hook",
         "[updater] silent check: new version v{latest} available (current v{current})"
     );
-    prompt_windows_update(app, latest_version).await;
+    prompt_windows_update(latest_version).await;
 }
 
 /// Helper: parse a string to `semver::Version`, log at warn on failure
@@ -356,15 +350,15 @@ async fn fetch_latest_version() -> Option<String> {
 /// Both flows END at the dialog. Pouch never downloads or installs the
 /// new build itself on Windows.
 #[cfg(target_os = "windows")]
-async fn prompt_windows_update(app: AppHandle, version: String) {
-    use tauri_plugin_clipboard_manager::ClipboardExt;
-
+async fn prompt_windows_update(version: String) {
     let title = "Update available";
 
     if is_scoop_install() {
         let message = format!("Pouch v{version} is available. Update with:\n\nscoop update pouch");
-        if ask_dialog(&app, title, &message, "Copy command", "Later").await {
-            if let Err(e) = app.clipboard().write_text("scoop update pouch".to_string()) {
+        if dialog::ask(title, &message, "Copy command", "Later").await {
+            let copied = arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_text("scoop update pouch"));
+            if let Err(e) = copied {
                 warn!(
                     target: "hook",
                     "[updater] clipboard write failed: {e}; falling back to release-page open"
@@ -379,49 +373,12 @@ async fn prompt_windows_update(app: AppHandle, version: String) {
     } else {
         let message =
             format!("Pouch v{version} is available. Download the latest release from GitHub.");
-        if ask_dialog(&app, title, &message, "Open release page", "Later").await {
+        if dialog::ask(title, &message, "Open release page", "Later").await {
             open_releases_page();
         } else {
             info!(target: "hook", "[updater] user deferred v{version} (portable)");
         }
     }
-}
-
-/// Async-await wrapper around the dialog plugin's callback-style
-/// `MessageDialogBuilder::show` for an `OkCancelCustom` two-button
-/// prompt. Returns `true` when the user picks the first ("ok") button.
-/// We use the non-blocking variant + a `oneshot` because the silent
-/// path runs on the `tauri::async_runtime` (`tokio` underneath) and
-/// awaiting a oneshot keeps the runtime worker free during the (often
-/// minutes-long) gap before the user clicks. Used by the Windows
-/// "soft notice" flow and by the macOS interactive check-failed
-/// friendly dialog (which also offers an "Open release page" button);
-/// the macOS update-available flow sticks with `blocking_show` inside
-/// `prompt_and_install` because that path continues straight into the
-/// synchronous `download_and_install` regardless.
-async fn ask_dialog(
-    app: &AppHandle,
-    title: &str,
-    message: &str,
-    ok_label: &str,
-    cancel_label: &str,
-) -> bool {
-    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-    let mut tx_slot = Some(tx);
-    app.dialog()
-        .message(message)
-        .title(title)
-        .kind(MessageDialogKind::Info)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            ok_label.to_string(),
-            cancel_label.to_string(),
-        ))
-        .show(move |ok| {
-            if let Some(tx) = tx_slot.take() {
-                let _ = tx.send(ok);
-            }
-        });
-    rx.await.unwrap_or(false)
 }
 
 /// Detect Scoop installs by looking for `\scoop\apps\pouch\` in the
@@ -442,12 +399,6 @@ fn is_scoop_install() -> bool {
 
 /// Shared "we found a new version" prompt → download → install → restart
 /// pipeline. Called by both [`check_silent`] and [`check_interactive`].
-///
-/// Uses `MessageDialogBuilder::blocking_show` because both callers run on
-/// the `tauri::async_runtime` (i.e. NOT the main UI thread), which is
-/// exactly the safe context the plugin's docs spell out for blocking
-/// dialogs. The blocking call returns `true` if the user picked the first
-/// ("Update") button.
 #[cfg(target_os = "macos")]
 async fn prompt_and_install(app: &AppHandle, update: tauri_plugin_updater::Update) {
     let version = update.version.clone();
@@ -464,22 +415,8 @@ async fn prompt_and_install(app: &AppHandle, update: tauri_plugin_updater::Updat
         format!("Pouch v{version} is available.\n\n{notes}\n\nUpdate now?\n\n{relaunch_hint}")
     };
 
-    // `blocking_show` is documented as safe off the main thread — we're
-    // inside a `tauri::async_runtime::spawn` task here, so this is OK.
-    // For `OkCancelCustom`, the bool result is `true` when the user picks
-    // the FIRST button ("Update"), `false` for the second ("Later").
-    let proceed = app
-        .dialog()
-        .message(message)
-        .title(format!("Update to v{version}"))
-        .kind(MessageDialogKind::Info)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Update".to_string(),
-            "Later".to_string(),
-        ))
-        .blocking_show();
-
-    if !proceed {
+    let title = format!("Update to v{version}");
+    if !dialog::ask(&title, &message, "Update", "Later").await {
         // No skipped-version persistence yet (would need a kv helper on
         // top of `storage.rs`); for now the user gets prompted again on
         // the next launch / next interactive check. See the TODO at the
@@ -513,11 +450,7 @@ async fn prompt_and_install(app: &AppHandle, update: tauri_plugin_updater::Updat
         .await
     {
         warn!(target: "hook", "[updater] download/install failed: {e}");
-        app.dialog()
-            .message(format!("Update failed:\n{e}"))
-            .title("Update failed")
-            .kind(MessageDialogKind::Error)
-            .show(|_| {});
+        dialog::tell(MessageLevel::Error, "Update failed", &e.to_string()).await;
         return;
     }
 

@@ -31,8 +31,6 @@ pub mod bootstrap;
 pub mod cache_store;
 pub mod config;
 pub mod dialog;
-#[cfg(target_os = "macos")]
-mod drag_drop;
 pub mod hook;
 pub mod http_fetcher;
 pub mod inject;
@@ -44,6 +42,8 @@ pub mod storage;
 mod titlebar;
 pub mod updater;
 pub mod util;
+#[cfg(target_os = "macos")]
+mod webkit;
 
 #[cfg(target_os = "macos")]
 use tauri::menu::{
@@ -129,13 +129,7 @@ pub fn run() {
     init_tracing();
     install_panic_hook();
 
-    let builder = tauri::Builder::default()
-        // Cross-platform message dialogs. Used today only by the
-        // `updater` module's interactive / error paths; the existing
-        // hand-rolled NSAlert in `dialog.rs` (text-input prompt) is
-        // macOS-only and still preferred there for the comboboxed URL
-        // entry — see that file's module doc for the rationale.
-        .plugin(tauri_plugin_dialog::init());
+    let builder = tauri::Builder::default();
 
     // macOS-only: the updater plugin, registered before the menu / setup hooks
     // so `app.updater()` is available by the time the silent check task
@@ -145,14 +139,6 @@ pub fn run() {
     // `updater::check_silent`.
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
-
-    // Windows-only: clipboard plugin backs the Scoop "Copy command"
-    // button in `updater::prompt_windows_update` — writes
-    // `scoop update pouch` via `ClipboardExt::write_text`. macOS never
-    // reaches that code path (it uses `tauri-plugin-updater`'s full
-    // download-and-install flow), so the plugin stays Windows-only.
-    #[cfg(target_os = "windows")]
-    let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
 
     // macOS-only: register the standard <App>/File/Edit/View/Window menu
     // bar. macOS users expect a native system menu bar (it lives at the
@@ -349,9 +335,7 @@ pub fn run() {
             // "Check for Updates…" — macOS-only; Windows has no manual
             // entry (the silent startup + 24h background check is the
             // only update path on Windows). Runs on the tauri async
-            // runtime so the blocking dialog inside `prompt_and_install`
-            // is off the main thread (a hard requirement spelled out by
-            // the dialog plugin's `blocking_show` docs).
+            // runtime because it talks to the network and waits for answers.
             if event.id() == MENU_ID_CHECK_FOR_UPDATES {
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -854,11 +838,8 @@ fn create_main_window_with_url(
     }
 
     #[cfg(target_os = "macos")]
-    if let Err(e) = drag_drop::use_webkit_drag_handling(&main_window) {
-        tracing::warn!(
-            target: "hook",
-            "[startup] handing drag-and-drop to WebKit failed: {e}"
-        );
+    if let Err(e) = webkit::complete(&main_window) {
+        tracing::warn!(target: "hook", "[startup] completing the web view failed: {e}");
     }
 
     // Cross-platform: attach the resize/move debounced state-saver so any
