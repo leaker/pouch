@@ -4,8 +4,9 @@
 #
 #   scripts/check.sh          everything below, in parallel
 #   scripts/check.sh native   format, clippy and tests on this system
-#   scripts/check.sh cross    from an Apple Silicon Mac: clippy for Windows and
-#                             Intel Macs, and the tests on Windows (under Wine)
+#   scripts/check.sh cross    from an Apple Silicon Mac: `mac-x64` and
+#                             `windows-lint` (clippy) and `windows-test` (the
+#                             tests, under Wine); each can also run alone
 #   scripts/check.sh repo     lint the workflows and shell scripts
 #
 # CI runs `native` on macOS and on Windows. `cross` finds most Windows failures
@@ -33,16 +34,27 @@ native() {
 }
 
 cross() {
-    # Own target directory, so that `native` can run at the same time.
-    export CARGO_TARGET_DIR="$PWD/target/cross"
+    parallel mac-x64 windows-lint windows-test
+}
 
+# Each group that can run beside another one has its own target directory:
+# Cargo locks them.
+mac-x64() {
+    export CARGO_TARGET_DIR="$PWD/target/cross/mac-x64"
     cargo clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
+}
 
+windows-lint() {
+    export CARGO_TARGET_DIR="$PWD/target/cross/windows-lint"
     PATH="$(brew --prefix llvm)/bin:$PATH"
     cargo xwin clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+}
 
-    # Test the ARM64 build: Wine then runs natively. x86_64 Wine crashes under
-    # Rosetta. `ring` needs the plain clang driver for this target.
+# Tests the ARM64 build: Wine then runs natively. x86_64 Wine crashes under
+# Rosetta.
+windows-test() {
+    export CARGO_TARGET_DIR="$PWD/target/cross/windows-test"
+    PATH="$(brew --prefix llvm)/bin:$PATH"
     docker build --quiet --tag "$WINE_IMAGE" - <<'DOCKERFILE'
 FROM debian:stable-slim
 RUN apt-get update \
@@ -50,10 +62,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 DOCKERFILE
     CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUNNER="../scripts/check.sh wine" \
-        cargo xwin test --cross-compiler clang --locked --target aarch64-pc-windows-msvc
+        cargo xwin test --locked --target aarch64-pc-windows-msvc
 }
 
-# Runs one Windows executable for `cross`. The repository is mounted at its own
+# Runs one Windows executable for `windows-test`. The repository is mounted at its own
 # path, so paths baked in at compile time stay valid.
 wine() {
     local repo
@@ -68,8 +80,9 @@ repo() {
     shellcheck scripts/*.sh
 }
 
-all() {
-    local groups=(native cross repo) pids=() logs failed=0 i
+# Runs the given groups at the same time, then reports each.
+parallel() {
+    local groups=("$@") pids=() logs failed=0 i
     logs="$(mktemp -d)"
     for i in "${!groups[@]}"; do
         ../scripts/check.sh "${groups[$i]}" >"$logs/${groups[$i]}.log" 2>&1 &
@@ -88,7 +101,8 @@ all() {
 }
 
 case "${1:-all}" in
-    all | native | cross | repo) "${1:-all}" ;;
+    all) parallel native mac-x64 windows-lint windows-test repo ;;
+    native | cross | mac-x64 | windows-lint | windows-test | repo) "$1" ;;
     wine) "$@" ;;
     *)
         sed -n '3,/^$/{s/^# \{0,1\}//p;}' "../scripts/check.sh" >&2
