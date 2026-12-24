@@ -7,7 +7,10 @@
 //! 10 years from generation (much longer than the leaf certs hudsucker mints
 //! on the fly, which carry their own short validity).
 
-use std::path::PathBuf;
+use std::fs::{OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use hudsucker::certificate_authority::RcgenAuthority;
@@ -49,6 +52,10 @@ pub fn load_or_create_authority() -> Result<RcgenAuthority, MitmError> {
             .map_err(|e| MitmError::Ca(format!("read {}: {e}", pem_path.display())))?;
         let key_pem = std::fs::read_to_string(&key_path)
             .map_err(|e| MitmError::Ca(format!("read {}: {e}", key_path.display())))?;
+        // Versions up to 2.1.4 created the key readable by every account.
+        if let Err(e) = restrict_to_owner(&key_path) {
+            tracing::warn!(target: "hook", "[mitm] could not restrict access to the CA key: {e}");
+        }
         tracing::info!(
             target: "hook",
             "[mitm] loaded existing CA from {}",
@@ -59,7 +66,7 @@ pub fn load_or_create_authority() -> Result<RcgenAuthority, MitmError> {
         let (cert_pem, key_pem) = generate_self_signed_ca()?;
         std::fs::write(&pem_path, &cert_pem)
             .map_err(|e| MitmError::Ca(format!("write {}: {e}", pem_path.display())))?;
-        std::fs::write(&key_path, &key_pem)
+        write_private(&key_path, &key_pem)
             .map_err(|e| MitmError::Ca(format!("write {}: {e}", key_path.display())))?;
         tracing::info!(
             target: "hook",
@@ -79,6 +86,24 @@ pub fn load_or_create_authority() -> Result<RcgenAuthority, MitmError> {
         LEAF_CACHE_SIZE,
         aws_lc_rs::default_provider(),
     ))
+}
+
+/// Write a file only the current user can read. Whoever has the CA key can
+/// impersonate every HTTPS site to this Mac.
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` has no effect on a file that already existed.
+    restrict_to_owner(path)?;
+    file.write_all(contents.as_bytes())
+}
+
+fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(path, Permissions::from_mode(0o600))
 }
 
 /// Generate a fresh ECDSA P-256 self-signed root CA. Returns `(cert_pem,
@@ -125,4 +150,26 @@ fn ca_directory() -> Result<PathBuf, MitmError> {
 /// treat that as "trust check inconclusive" and skip the install prompt.
 pub fn ca_pem_path() -> Option<PathBuf> {
     ca_directory().ok().map(|d| d.join("pouch-ca.pem"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_key_is_readable_by_its_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let fresh = dir.path().join("fresh.key");
+        write_private(&fresh, "secret").unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+
+        let existing = dir.path().join("existing.key");
+        std::fs::write(&existing, "an older and longer secret").unwrap();
+        std::fs::set_permissions(&existing, Permissions::from_mode(0o644)).unwrap();
+        write_private(&existing, "secret").unwrap();
+        assert_eq!(mode(&existing), 0o600);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "secret");
+    }
 }

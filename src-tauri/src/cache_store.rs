@@ -1,121 +1,240 @@
-//! Filesystem-backed cache store for the `cache://` scheme.
+//! Files on disk that stand in for responses from the network.
 //!
 //! Layout:
-//! - `<cache_root>/<host>/<pathname>` — body bytes
-//! - `<cache_root>/<host>/<pathname>.meta.json` — sidecar metadata
+//! - `<cache root>/<host>/<path>`: the body, meant to be edited by the user
+//! - `<cache root>/<host>/<path>.meta.json`: content type and headers
 //!
-//! Writes are atomic (temp file + persist). Reads return `None` if the body
-//! or sidecar is missing.
+//! Two rules hold everywhere in this module:
+//! - Pages choose their own URLs, so a URL must never name a file outside the
+//!   folder of its own host. [`CacheKey`] enforces this.
+//! - A body that exists belongs to the user. [`write`] never replaces one, and
+//!   [`read`] serves it even when its sidecar is gone.
 
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::Url;
 
-/// Errors produced by [`cache_key_from_url`].
+/// Appended to the name of a body to get the name of its sidecar.
+const SIDECAR_SUFFIX: &str = ".meta.json";
+
+/// Why a URL has no place in the cache.
 #[derive(Debug, Error)]
 pub enum CacheKeyError {
     #[error("invalid URL: {0}")]
     Parse(#[from] url::ParseError),
     #[error("URL is missing a host component")]
     MissingHost,
+    #[error("URL does not map to plain file names")]
+    UnsafeName,
 }
 
-/// Derive the cache key from an arbitrary http/https URL.
+/// Where the response for one URL lives inside the cache folder.
 ///
-/// - **No query**: `<host>/<path>` — `path` is preserved verbatim (with `/`
-///   → `index.html` so directory-style URLs stay readable as files on disk).
-/// - **With query**: `<host>/<path>.__qs_<hash>__<ext>` — the original path
-///   (including extension) is preserved byte-for-byte as a prefix, and a
-///   short hex hash of the raw query is appended as a flat filename suffix.
-///   The original extension is **repeated** at the very end so editors,
-///   IDEs, and Quick Look still recognise the file type. URLs that differ
-///   only by query string get distinct cache entries (otherwise dynamic
-///   query params like `?time=…&sign=…` collide and a stale signed token
-///   gets replayed). We hash rather than embed the raw query because Windows
-///   file systems reject `?`, `*`, `:`, `<`, `>`, `|` in path names.
-/// - **Fragments** (`#frag`) are intentionally dropped — per HTTP semantics
-///   fragments are client-side only and never reach the server, so they MUST
-///   NOT influence the cache identity (Chromium, Firefox, and the HTTP cache
-///   spec all behave this way).
-/// - **Scheme** (`http://` vs `https://`) is intentionally ignored — variants
-///   of the same host+path share a cache entry.
-/// - **Query order** is **not** normalised — `?a=1&b=2` and `?b=2&a=1` map to
-///   different keys. This matches the conservative behaviour of every common
-///   HTTP cache (CDNs, browsers): re-ordering query params can change which
-///   resource the upstream serves, so treating them as distinct is safer.
-pub fn cache_key_from_url(url: &str) -> Result<String, CacheKeyError> {
-    let parsed = url::Url::parse(url)?;
-    let host = parsed.host_str().ok_or(CacheKeyError::MissingHost)?;
-    let raw_path = parsed.path();
-    let pathname = if raw_path.is_empty() {
-        "/index.html".to_string()
-    } else if raw_path.ends_with('/') {
-        format!("{raw_path}index.html")
+/// - **No query**: `<host>/<path>`, percent-decoded so the files stay readable.
+///   A trailing `/` becomes `index.html`.
+/// - **With query**: `<host>/<path>.__qs_<hash>__<ext>`. The hash keeps URLs
+///   apart that differ only in their query, otherwise a stale signed token
+///   would be replayed. The extension is repeated so editors still recognise
+///   the file type. Query order is not normalised, as in every HTTP cache.
+/// - **Non-default port**: the folder is `<host>_<port>`.
+///
+/// Every URL segment becomes exactly one plain file name (see [`file_name`]),
+/// so joining a key to the cache root cannot leave the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheKey {
+    /// Folder of the host, followed by one name per path segment.
+    names: Vec<String>,
+    /// The URL this key was made from, to recognise files that belong to a
+    /// different one.
+    url: Url,
+}
+
+impl CacheKey {
+    pub fn from_url(url: &str) -> Result<Self, CacheKeyError> {
+        let url = Url::parse(url)?;
+        let host = url
+            .host_str()
+            .filter(|host| !host.is_empty())
+            .ok_or(CacheKeyError::MissingHost)?;
+
+        let mut names = vec![match url.port() {
+            Some(port) => file_name(&format!("{host}_{port}")),
+            None => file_name(host),
+        }];
+        names.extend(
+            url.path()
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+                .map(file_name),
+        );
+        if names.len() == 1 || url.path().ends_with('/') {
+            names.push("index.html".to_string());
+        }
+
+        // A body named like a sidecar would be read as the headers of the file
+        // next to it, so such URLs always carry the marker.
+        let query = url.query().unwrap_or_default();
+        if let Some(last) = names.last_mut() {
+            if !query.is_empty() || last.to_ascii_lowercase().ends_with(SIDECAR_SUFFIX) {
+                *last = with_query_marker(last, query);
+            }
+        }
+
+        // `file_name` already guarantees this. Checked again because a mistake
+        // there would let any web page read and write the user's files.
+        if !names.iter().all(|name| is_plain_name(name)) {
+            return Err(CacheKeyError::UnsafeName);
+        }
+        Ok(Self { names, url })
+    }
+
+    fn body_path(&self, root: &Path) -> PathBuf {
+        let mut path = root.to_path_buf();
+        path.extend(&self.names);
+        path
+    }
+
+    /// Where versions up to 2.1.4 kept this body: they left the port out of
+    /// the folder name. `None` when the port never mattered.
+    fn body_path_without_port(&self, root: &Path) -> Option<PathBuf> {
+        self.url.port()?;
+        let mut path = root.join(file_name(self.url.host_str()?));
+        path.extend(&self.names[1..]);
+        Some(path)
+    }
+
+    /// Whether a file saved for `original_url` may answer this URL. Different
+    /// URLs can end up at the same file: names are decoded, macOS and Windows
+    /// ignore letter case, and the query hash is short.
+    fn accepts(&self, original_url: &str) -> bool {
+        let Ok(stored) = Url::parse(original_url) else {
+            // Only a hand-written sidecar has no usable URL.
+            return true;
+        };
+        // Anyone on the network can forge an http response, so it must never
+        // stand in for https.
+        if self.url.scheme() == "https" && stored.scheme() != "https" {
+            return false;
+        }
+        let query = |url: &Url| url.query().unwrap_or_default().to_string();
+        self.url.host_str() == stored.host_str()
+            && self.url.port() == stored.port()
+            && self.url.path() == stored.path()
+            && query(&self.url) == query(&stored)
+    }
+}
+
+impl fmt::Display for CacheKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.names.join("/"))
+    }
+}
+
+/// Turn one percent-encoded URL segment into one file name.
+fn file_name(segment: &str) -> String {
+    file_name_for(segment, cfg!(windows))
+}
+
+/// Decode `segment`, then percent-encode again whatever the file system would
+/// not take as part of a plain name: separators, `.` and `..`, control
+/// characters, and on Windows its reserved characters and device names.
+fn file_name_for(segment: &str, windows: bool) -> String {
+    let decoded = percent_decode_str(segment).decode_utf8_lossy();
+    let reserved: &[char] = if windows {
+        &['/', '\\', ':', '*', '?', '"', '<', '>', '|']
     } else {
-        raw_path.to_string()
+        &['/']
     };
 
-    // `pathname` is guaranteed to start with '/', so the format strings below
-    // produce `host/path` without double slashes.
-    match parsed.query() {
-        Some(q) if !q.is_empty() => {
-            let hash = short_query_hash(q);
-            let base = format!("{host}{pathname}");
-            Ok(append_qs_marker(&base, &hash))
+    let mut name = String::with_capacity(decoded.len());
+    for c in decoded.chars() {
+        if c.is_control() || reserved.contains(&c) {
+            push_encoded(&mut name, c);
+        } else {
+            name.push(c);
         }
-        _ => Ok(format!("{host}{pathname}")),
+    }
+
+    if name == "." || name == ".." {
+        return name.replace('.', "%2E");
+    }
+    if windows {
+        // Windows drops trailing dots and spaces, which would merge files.
+        if let Some(last) = name.pop() {
+            if last == '.' || last == ' ' {
+                push_encoded(&mut name, last);
+            } else {
+                name.push(last);
+            }
+        }
+        if is_windows_device(&name) {
+            let first = name.remove(0);
+            let mut encoded = String::new();
+            push_encoded(&mut encoded, first);
+            name.insert_str(0, &encoded);
+        }
+    }
+    name
+}
+
+fn push_encoded(out: &mut String, c: char) {
+    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+        out.push_str(&format!("%{byte:02X}"));
     }
 }
 
-/// Append the query-string marker `.__qs_<hash>__` to the last path segment
-/// of `base`, then **repeat** the original extension so editors, IDEs, and
-/// Quick Look still recognise the file type.
-///
-/// Rules:
-/// - If the last segment has a real extension (i.e. `.` exists at byte index
-///   `> 0` within the filename — leading-dot files like `.htaccess` are
-///   treated as extensionless), the extension is duplicated after the
-///   marker: `foo.js` → `foo.js.__qs_<hash>__.js`.
-/// - Otherwise (no `.` or leading-dot file), the marker is appended without
-///   any trailing extension: `.htaccess` → `.htaccess.__qs_<hash>__`.
-/// - For double extensions only the **last** one is repeated:
-///   `foo.tar.gz` → `foo.tar.gz.__qs_<hash>__.gz`.
-fn append_qs_marker(base: &str, hash: &str) -> String {
-    let (dir, filename) = match base.rfind('/') {
-        Some(idx) => (&base[..=idx], &base[idx + 1..]),
-        None => ("", base),
-    };
-
-    if filename.is_empty() {
-        // Defensive: trailing-slash paths are normalised to `/index.html`
-        // upstream, so we should never land here in practice.
-        return format!("{base}.__qs_{hash}__");
+/// `CON`, `aux.js`, `LPT1.txt` and the like open a device instead of a file.
+fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
     }
-
-    match filename.rfind('.') {
-        // `idx > 0` excludes leading-dot files (`.htaccess`) from being
-        // treated as having an extension. `rfind('.')` returns a byte index;
-        // since `.` is ASCII it is always at a char boundary even when the
-        // filename contains multi-byte characters elsewhere.
-        Some(idx) if idx > 0 => {
-            let ext = &filename[idx..]; // includes the leading '.'
-            format!("{dir}{filename}.__qs_{hash}__{ext}")
-        }
-        _ => format!("{dir}{filename}.__qs_{hash}__"),
-    }
+    stem.strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|rest| {
+            let mut chars = rest.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        })
 }
 
-/// 32-bit hex digest of the raw query string, derived from std's
-/// `DefaultHasher` (a SipHash-2-4 variant in current rust). 8 hex chars =
-/// 32-bit hash space — collision probability is ~1.2e-5 at 100 distinct keys
-/// per (host, path), which is acceptable for our single-user cache (a
-/// collision returns a stale body and is no worse than the pre-fix bug).
+/// Whether `name` is one ordinary path component on this system.
+fn is_plain_name(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(only)), None) if only == name
+    )
+}
+
+/// Append `.__qs_<hash>__` to a file name and repeat its extension:
+/// `foo.js` → `foo.js.__qs_<hash>__.js`. Names without an extension, including
+/// `.htaccess`, get the marker only.
+fn with_query_marker(name: &str, query: &str) -> String {
+    let hash = short_query_hash(query);
+    let ext = match name.rfind('.') {
+        Some(idx) if idx > 0 => &name[idx..],
+        _ => "",
+    };
+    format!("{name}.__qs_{hash}__{ext}")
+}
+
+/// 32-bit hex digest of the raw query string. Not a security boundary: a
+/// collision is caught by [`CacheKey::accepts`].
 ///
-/// We deliberately avoid pulling in a cryptographic crate (`sha2` etc.) —
-/// this hash is a cache-namespacing key, not a security boundary.
+/// std does not promise that `DefaultHasher` stays the same between Rust
+/// releases, but files on disk depend on it. A test pins its output.
 fn short_query_hash(query: &str) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -232,10 +351,8 @@ pub(crate) static CACHE_ROOT_OVERRIDE_LOCK: tokio::sync::Mutex<()> =
 
 /// Returns the absolute path of the cache root.
 ///
-/// Resolution chain (see [`crate::util::user_data_dir`]):
-/// - dev: `<CARGO_MANIFEST_DIR>/../overrides`.
-/// - macOS prod: `~/Library/Application Support/Pouch/overrides`.
-/// - Windows prod: `<exe parent>/overrides`.
+/// `overrides/` in the user data folder (see [`crate::util::user_data_dir`]),
+/// or in the repo root for dev builds.
 ///
 /// Honours the `CACHE_ROOT_OVERRIDE` env var (used by tests). The directory
 /// is created on first call, and its absolute path is logged once at INFO.
@@ -274,126 +391,186 @@ pub fn cache_root() -> &'static Path {
         .as_path()
 }
 
-/// Decode a percent-encoded `cache_key` into a filesystem-safe path segment.
-fn decode_key(cache_key: &str) -> String {
-    percent_decode_str(cache_key)
-        .decode_utf8_lossy()
-        .into_owned()
-}
-
-fn body_path(cache_key: &str) -> PathBuf {
-    cache_root().join(decode_key(cache_key))
-}
-
 fn sidecar_path(body: &Path) -> PathBuf {
-    let mut p = body.as_os_str().to_owned();
-    p.push(".meta.json");
-    PathBuf::from(p)
+    let mut path = body.as_os_str().to_owned();
+    path.push(SIDECAR_SUFFIX);
+    PathBuf::from(path)
 }
 
-/// Read a cached entry. Returns `None` if either the body or sidecar is
-/// missing or corrupt.
-pub async fn read(cache_key: &str) -> Option<(Vec<u8>, Metadata)> {
-    let body = body_path(cache_key);
-    let sidecar = sidecar_path(&body);
-
-    let (body_bytes, meta_bytes) = tokio::join!(
-        tokio::fs::read(&body),
-        tokio::fs::read(&sidecar),
-    );
-    let body_bytes = body_bytes.ok()?;
-    let meta_bytes = meta_bytes.ok()?;
-    let meta: Metadata = serde_json::from_slice(&meta_bytes).ok()?;
-    Some((body_bytes, meta))
+/// Read a cached entry. Returns `None` when there is no body, or when the body
+/// was saved for a different URL.
+pub async fn read(key: &CacheKey) -> Option<(Vec<u8>, Metadata)> {
+    let key = key.clone();
+    tokio::task::spawn_blocking(move || read_from(cache_root(), &key))
+        .await
+        .ok()
+        .flatten()
 }
 
-/// Atomically write a cached entry and its sidecar.
-pub async fn write(cache_key: &str, body: &[u8], meta: &Metadata) -> std::io::Result<()> {
-    let body_target = body_path(cache_key);
-    let sidecar_target = sidecar_path(&body_target);
-
-    if let Some(parent) = body_target.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-
-    let meta_json = serde_json::to_vec_pretty(meta)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let body_owned = body.to_vec();
-
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let parent = body_target.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache path has no parent")
-        })?;
-
-        let mut body_tmp = tempfile::NamedTempFile::new_in(parent)?;
-        std::io::Write::write_all(body_tmp.as_file_mut(), &body_owned)?;
-        body_tmp.as_file_mut().sync_all()?;
-        body_tmp.persist(&body_target).map_err(|e| e.error)?;
-
-        let mut meta_tmp = tempfile::NamedTempFile::new_in(parent)?;
-        std::io::Write::write_all(meta_tmp.as_file_mut(), &meta_json)?;
-        meta_tmp.as_file_mut().sync_all()?;
-        meta_tmp.persist(&sidecar_target).map_err(|e| e.error)?;
-
-        Ok(())
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
-/// Delete the cached body and sidecar for a single cache_key. Missing files
-/// are not an error.
-pub async fn clear_url(cache_key: &str) -> std::io::Result<()> {
-    let body = body_path(cache_key);
-    let sidecar = sidecar_path(&body);
-    ignore_not_found(tokio::fs::remove_file(&body).await)?;
-    ignore_not_found(tokio::fs::remove_file(&sidecar).await)?;
-    Ok(())
-}
-
-/// Recursively delete the directory for a host.
-pub async fn clear_host(host: &str) -> std::io::Result<()> {
-    let target = cache_root().join(decode_key(host));
-    ignore_not_found(tokio::fs::remove_dir_all(&target).await)
-}
-
-/// Delete every entry inside the cache root (preserving the root directory
-/// and any `.gitkeep` file).
-pub async fn clear_all() -> std::io::Result<()> {
-    let root = cache_root().to_path_buf();
-    let mut entries = match tokio::fs::read_dir(&root).await {
-        Ok(rd) => rd,
-        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+fn read_from(root: &Path, key: &CacheKey) -> Option<(Vec<u8>, Metadata)> {
+    let path = key.body_path(root);
+    let Ok(body) = std::fs::read(&path) else {
+        let path = key.body_path_without_port(root)?;
+        let meta = read_sidecar(&path)?;
+        if !key.accepts(&meta.original_url) {
+            return None;
+        }
+        return Some((std::fs::read(&path).ok()?, meta));
     };
 
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.file_name() == ".gitkeep" {
-            continue;
+    if let Some(meta) = read_sidecar(&path) {
+        if !key.accepts(&meta.original_url) {
+            tracing::debug!(
+                target: "hook",
+                "cached file belongs to another URL key={} saved_for={}",
+                key,
+                meta.original_url
+            );
+            return None;
         }
-        let path = entry.path();
-        let file_type = entry.file_type().await?;
-        if file_type.is_dir() {
-            ignore_not_found(tokio::fs::remove_dir_all(&path).await)?;
-        } else {
-            ignore_not_found(tokio::fs::remove_file(&path).await)?;
-        }
+        return Some((body, meta));
     }
-    Ok(())
+
+    // No sidecar: the user put this file here, or lost the sidecar. Either way
+    // it is what they want served.
+    let name = key.names.last()?;
+    if is_system_litter(name) {
+        return None;
+    }
+    let meta = Metadata {
+        original_url: key.url.to_string(),
+        content_type: guess_content_type(name).map(str::to_string),
+        ..Metadata::default()
+    };
+    Some((body, meta))
 }
 
-fn ignore_not_found(r: std::io::Result<()>) -> std::io::Result<()> {
-    match r {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+fn read_sidecar(body: &Path) -> Option<Metadata> {
+    let path = sidecar_path(body);
+    let json = std::fs::read(&path).ok()?;
+    match serde_json::from_slice(&json) {
+        Ok(meta) => Some(meta),
+        Err(e) => {
+            tracing::warn!(
+                target: "hook",
+                "ignoring unreadable sidecar {}: {e}",
+                path.display()
+            );
+            None
+        }
     }
+}
+
+/// Files Finder and Explorer leave in folders. They list what is around them,
+/// which is none of a page's business.
+fn is_system_litter(name: &str) -> bool {
+    name.starts_with("._")
+        || [".DS_Store", "Thumbs.db", "desktop.ini"]
+            .iter()
+            .any(|litter| name.eq_ignore_ascii_case(litter))
+}
+
+/// Content type for a body without a sidecar, judged by its extension. `None`
+/// lets the webview find out by itself.
+fn guess_content_type(name: &str) -> Option<&'static str> {
+    let (_, extension) = name.rsplit_once('.')?;
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" | "cjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "xml" => "application/xml",
+        "txt" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "pdf" => "application/pdf",
+        _ => return None,
+    })
+}
+
+/// What [`write`] did with a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Stored,
+    /// There already was a file. It may hold the user's changes, so it stays.
+    KeptExisting,
+}
+
+/// Store a response, unless its file already exists.
+pub async fn write(key: &CacheKey, body: &[u8], meta: &Metadata) -> std::io::Result<WriteOutcome> {
+    let (key, body, meta) = (key.clone(), body.to_vec(), meta.clone());
+    tokio::task::spawn_blocking(move || write_to(cache_root(), &key, &body, &meta))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn write_to(
+    root: &Path,
+    key: &CacheKey,
+    body: &[u8],
+    meta: &Metadata,
+) -> std::io::Result<WriteOutcome> {
+    /// Held while a pair of files gets its final names, so a body never ends up
+    /// next to the sidecar of another response.
+    static RENAMING: Mutex<()> = Mutex::new(());
+
+    let body_target = key.body_path(root);
+    if body_target.try_exists()? {
+        return Ok(WriteOutcome::KeptExisting);
+    }
+    let parent = body_target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let meta_file = temp_file_with(parent, &serde_json::to_vec_pretty(meta)?)?;
+    let body_file = temp_file_with(parent, body)?;
+
+    let _renaming = RENAMING.lock().unwrap_or_else(PoisonError::into_inner);
+    if body_target.try_exists()? {
+        return Ok(WriteOutcome::KeptExisting);
+    }
+    // Sidecar first: if Pouch dies in between, a sidecar alone counts as "not
+    // cached", while a body alone would be served without its headers.
+    meta_file.persist(sidecar_path(&body_target))?;
+    body_file.persist(&body_target)?;
+    Ok(WriteOutcome::Stored)
+}
+
+fn temp_file_with(folder: &Path, contents: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    std::io::Write::write_all(&mut file, contents)?;
+    file.as_file().sync_all()?;
+    Ok(file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn key(url: &str) -> CacheKey {
+        CacheKey::from_url(url).unwrap_or_else(|e| panic!("{url}: {e}"))
+    }
+
+    fn name_of(url: &str) -> String {
+        key(url).to_string()
+    }
 
     fn meta_for(url: &str) -> Metadata {
         Metadata {
@@ -406,314 +583,418 @@ mod tests {
         }
     }
 
-    /// Run a closure with `CACHE_ROOT_OVERRIDE` pointing at a fresh tempdir.
-    async fn with_temp_root<F, Fut, R>(f: F) -> R
-    where
-        F: FnOnce(PathBuf) -> Fut,
-        Fut: std::future::Future<Output = R>,
-    {
-        let tmp = TempDir::new().expect("tempdir");
-        let _guard = CACHE_ROOT_OVERRIDE_LOCK.lock().await;
-        // Safe in single-threaded tokio test (`flavor = current_thread` default).
-        std::env::set_var("CACHE_ROOT_OVERRIDE", tmp.path());
-        let result = f(tmp.path().to_path_buf()).await;
-        std::env::remove_var("CACHE_ROOT_OVERRIDE");
-        drop(tmp);
-        result
+    /// Store `body` the way the proxy does: key and sidecar from the same URL.
+    fn store(root: &TempDir, url: &str, body: &[u8]) -> WriteOutcome {
+        write_to(root.path(), &key(url), body, &meta_for(url)).unwrap()
     }
 
-    /// One large serial test covering all cache_store behaviours so we don't
-    /// need to depend on `serial_test` to coordinate the env var override.
-    #[tokio::test]
-    async fn cache_store_full_suite() {
-        // 1) write/read round-trip preserves bytes and metadata exactly.
-        with_temp_root(|root| async move {
-            let body = b"hello world";
-            let meta = meta_for("https://example.com/a.txt");
-            write("example.com/a.txt", body, &meta).await.unwrap();
+    fn load(root: &TempDir, url: &str) -> Option<Vec<u8>> {
+        read_from(root.path(), &key(url)).map(|(body, _)| body)
+    }
 
-            assert!(root.join("example.com/a.txt").exists());
-            assert!(root.join("example.com/a.txt.meta.json").exists());
+    // --- names ------------------------------------------------------------
 
-            let (got_body, got_meta) = read("example.com/a.txt").await.unwrap();
-            assert_eq!(got_body, body);
-            assert_eq!(got_meta, meta);
-        })
-        .await;
+    #[test]
+    fn urls_without_a_query_keep_their_path() {
+        assert_eq!(name_of("https://x.com/a"), "x.com/a");
+        assert_eq!(name_of("https://x.com/path/bar.css"), "x.com/path/bar.css");
+        assert_eq!(name_of("http://x.com/a.png"), "x.com/a.png");
+        assert_eq!(name_of("https://x.com:443/a.png"), "x.com/a.png");
+        assert_eq!(name_of("https://x.com/a?"), "x.com/a");
+        assert_eq!(name_of("https://x.com/a#frag"), "x.com/a");
+        assert_eq!(name_of("https://x.com/p%20q.png"), "x.com/p q.png");
+    }
 
-        // 2) read of a missing key returns None.
-        with_temp_root(|_root| async move {
-            assert!(read("example.com/missing").await.is_none());
-        })
-        .await;
+    #[test]
+    fn folder_urls_become_index_html() {
+        assert_eq!(name_of("https://x.com"), "x.com/index.html");
+        assert_eq!(name_of("https://x.com/"), "x.com/index.html");
+        assert_eq!(name_of("https://x.com/path/"), "x.com/path/index.html");
+        assert_eq!(name_of("https://x.com//"), "x.com/index.html");
+    }
 
-        // 2b) read returns None when sidecar is missing even if body exists.
-        with_temp_root(|root| async move {
-            let body_target = root.join("example.com/orphan.txt");
-            tokio::fs::create_dir_all(body_target.parent().unwrap())
-                .await
-                .unwrap();
-            tokio::fs::write(&body_target, b"x").await.unwrap();
-            assert!(read("example.com/orphan.txt").await.is_none());
-        })
-        .await;
-
-        // 3) clear_url removes both body and sidecar; subsequent read is None.
-        with_temp_root(|root| async move {
-            let meta = meta_for("https://example.com/b.txt");
-            write("example.com/b.txt", b"data", &meta).await.unwrap();
-            assert!(root.join("example.com/b.txt").exists());
-            clear_url("example.com/b.txt").await.unwrap();
-            assert!(!root.join("example.com/b.txt").exists());
-            assert!(!root.join("example.com/b.txt.meta.json").exists());
-            assert!(read("example.com/b.txt").await.is_none());
-            // calling again on a missing entry is a no-op.
-            clear_url("example.com/b.txt").await.unwrap();
-        })
-        .await;
-
-        // 4) clear_host removes the entire host subtree.
-        with_temp_root(|root| async move {
-            let m = meta_for("https://example.com/x");
-            write("example.com/x.txt", b"x", &m).await.unwrap();
-            write("example.com/sub/y.txt", b"y", &m).await.unwrap();
-            write("other.com/z.txt", b"z", &m).await.unwrap();
-            clear_host("example.com").await.unwrap();
-            assert!(!root.join("example.com").exists());
-            assert!(root.join("other.com/z.txt").exists());
-            // missing host is a no-op.
-            clear_host("never-existed.com").await.unwrap();
-        })
-        .await;
-
-        // 5) clear_all removes everything but keeps the root and .gitkeep.
-        with_temp_root(|root| async move {
-            tokio::fs::write(root.join(".gitkeep"), b"").await.unwrap();
-            let m = meta_for("https://example.com/x");
-            write("example.com/x.txt", b"x", &m).await.unwrap();
-            write("foo.com/y.txt", b"y", &m).await.unwrap();
-            clear_all().await.unwrap();
-            assert!(root.exists());
-            assert!(root.join(".gitkeep").exists());
-            assert!(!root.join("example.com").exists());
-            assert!(!root.join("foo.com").exists());
-        })
-        .await;
-
-        // 6) cache_key_from_url maps standard https URL → host + path.
+    /// Every query-string file in existing `overrides/` folders depends on
+    /// these exact values. If this fails after a Rust update, std changed
+    /// `DefaultHasher`: bring the old algorithm along instead of editing the
+    /// expected names.
+    #[test]
+    fn query_markers_never_change() {
         assert_eq!(
-            cache_key_from_url("https://example.com/static/a.png").unwrap(),
-            "example.com/static/a.png"
-        );
-
-        // 7) http URL behaves identically — scheme does not influence the key.
-        assert_eq!(
-            cache_key_from_url("http://example.com/static/a.png").unwrap(),
-            "example.com/static/a.png"
-        );
-
-        // 8) trailing slash → append index.html (matches SDK + url_resolver).
-        assert_eq!(
-            cache_key_from_url("https://example.com/").unwrap(),
-            "example.com/index.html"
+            name_of("https://x.com/foo.js?v=1"),
+            "x.com/foo.js.__qs_d2788de5__.js"
         );
         assert_eq!(
-            cache_key_from_url("https://example.com/path/").unwrap(),
-            "example.com/path/index.html"
-        );
-
-        // 9) URLs with no query map to the bare `host/path` (back-compat
-        //    with cache files written before query-aware keys existed).
-        assert_eq!(
-            cache_key_from_url("https://x.com/a").unwrap(),
-            "x.com/a"
-        );
-
-        // 9a) No-query keys are unaffected (path preserved verbatim, including
-        //     extension and nested segments).
-        assert_eq!(
-            cache_key_from_url("https://x.com/foo.js").unwrap(),
-            "x.com/foo.js"
+            name_of("https://x.com/foo.js?v=2"),
+            "x.com/foo.js.__qs_236fb5e3__.js"
         );
         assert_eq!(
-            cache_key_from_url("https://x.com/path/bar.css").unwrap(),
-            "x.com/path/bar.css"
+            name_of("https://x.com/.htaccess?v=1"),
+            "x.com/.htaccess.__qs_d2788de5__"
         );
-
-        // 9b) With a query, the marker `.__qs_<hash>__` is appended as a
-        //     flat filename suffix and the original extension is repeated
-        //     so editors / Quick Look still recognise the file type.
-        //     Distinct queries → distinct hashes (the H1 fix). The exact
-        //     hash bytes come from std DefaultHasher and aren't stable
-        //     across rust releases — assert structure, not bytes.
-        let k1 = cache_key_from_url("https://x.com/foo.js?v=1").unwrap();
-        let k2 = cache_key_from_url("https://x.com/foo.js?v=2").unwrap();
-        assert!(k1.starts_with("x.com/foo.js.__qs_"), "k1 was {k1}");
-        assert!(k1.ends_with("__.js"), "k1 was {k1}");
-        assert!(k2.starts_with("x.com/foo.js.__qs_"), "k2 was {k2}");
-        assert!(k2.ends_with("__.js"), "k2 was {k2}");
-        assert_ne!(k1, k2, "different queries must yield different keys");
-
-        // 9c) Nested path is preserved verbatim as the prefix, marker is
-        //     still appended to the last segment.
-        let k_nested = cache_key_from_url("https://x.com/path/bar.css?v=1").unwrap();
-        assert!(
-            k_nested.starts_with("x.com/path/bar.css.__qs_"),
-            "k_nested was {k_nested}"
-        );
-        assert!(k_nested.ends_with("__.css"), "k_nested was {k_nested}");
-
-        // 9c-i) Leading-dot file (`.htaccess`) has no real extension, so
-        //       no extension is repeated after the marker.
-        let k_ht = cache_key_from_url("https://x.com/.htaccess?v=1").unwrap();
-        assert!(
-            k_ht.starts_with("x.com/.htaccess.__qs_"),
-            "k_ht was {k_ht}"
-        );
-        assert!(k_ht.ends_with("__"), "k_ht was {k_ht}");
-        assert!(
-            !k_ht.ends_with(".htaccess"),
-            "leading-dot must not be repeated as ext: {k_ht}"
-        );
-
-        // 9c-ii) Double extension: only the **last** segment is repeated.
-        let k_tgz = cache_key_from_url("https://x.com/foo.tar.gz?v=1").unwrap();
-        assert!(
-            k_tgz.starts_with("x.com/foo.tar.gz.__qs_"),
-            "k_tgz was {k_tgz}"
-        );
-        assert!(k_tgz.ends_with("__.gz"), "k_tgz was {k_tgz}");
-
-        // 9d) Fragment is NOT part of the cache key (HTTP semantics).
         assert_eq!(
-            cache_key_from_url("https://x.com/foo.js?b=c").unwrap(),
-            cache_key_from_url("https://x.com/foo.js?b=c#frag").unwrap(),
+            name_of("https://x.com/f.tar.gz?v=1"),
+            "x.com/f.tar.gz.__qs_d2788de5__.gz"
         );
-
-        // 9e) Empty query (`?`) is treated as no query.
         assert_eq!(
-            cache_key_from_url("https://x.com/a?").unwrap(),
-            "x.com/a"
+            name_of("https://x.com/api?v=1"),
+            "x.com/api.__qs_d2788de5__"
         );
-
-        // 9f) Trailing-slash → index.html upstream rule still applies; the
-        //     marker is appended to the synthesised `index.html` filename.
-        let k_root = cache_key_from_url("https://x.com/?q=1").unwrap();
-        assert!(
-            k_root.starts_with("x.com/index.html.__qs_"),
-            "k_root was {k_root}"
+        assert_eq!(
+            name_of("https://x.com/?v=1#frag"),
+            "x.com/index.html.__qs_d2788de5__.html"
         );
-        assert!(k_root.ends_with("__.html"), "k_root was {k_root}");
+    }
 
-        // 9g) Cache-Control decisions cover the subset we honour.
-        assert_eq!(should_cache(None), CachePolicy::Store);
-        assert_eq!(should_cache(Some("public")), CachePolicy::Store);
+    #[test]
+    fn other_ports_get_their_own_folder() {
+        assert_eq!(name_of("http://localhost:3000/a.js"), "localhost_3000/a.js");
+        assert_eq!(name_of("http://localhost:4000/a.js"), "localhost_4000/a.js");
+        assert_eq!(name_of("http://x.com:443/a.js"), "x.com_443/a.js");
+    }
+
+    #[test]
+    fn urls_without_a_host_have_no_key() {
         assert!(matches!(
-            should_cache(Some("no-store")),
-            CachePolicy::Skip { reason: "no-store" }
-        ));
-        assert!(matches!(
-            should_cache(Some("private, max-age=300")),
-            CachePolicy::Skip { reason: "private" }
-        ));
-        assert!(matches!(
-            should_cache(Some("no-cache")),
-            CachePolicy::Skip { reason: "no-cache" }
-        ));
-        assert!(matches!(
-            should_cache(Some("max-age=0")),
-            CachePolicy::Skip { reason: "max-age=0" }
-        ));
-        assert!(matches!(
-            should_cache(Some("s-maxage=0")),
-            CachePolicy::Skip { reason: "s-maxage=0" }
-        ));
-        // Non-zero max-age is still cacheable (we don't track freshness).
-        assert_eq!(should_cache(Some("max-age=300")), CachePolicy::Store);
-        // Mixed-case directives.
-        assert!(matches!(
-            should_cache(Some("No-Store")),
-            CachePolicy::Skip { reason: "no-store" }
-        ));
-
-        // 10) malformed URL or missing host → error.
-        assert!(matches!(
-            cache_key_from_url("not a url"),
+            CacheKey::from_url("not a url"),
             Err(CacheKeyError::Parse(_))
         ));
         assert!(matches!(
-            cache_key_from_url("file:///etc/hosts"),
+            CacheKey::from_url("file:///etc/hosts"),
             Err(CacheKeyError::MissingHost)
         ));
+    }
 
-        // 11) percent-encoded cache_key is decoded before touching disk.
-        with_temp_root(|root| async move {
-            let m = meta_for("https://example.com/p%20q.png");
-            write("example.com/p%20q.png", b"img", &m).await.unwrap();
-            let on_disk = root.join("example.com/p q.png");
-            assert!(on_disk.exists(), "decoded path should exist: {:?}", on_disk);
-            assert!(!root.join("example.com/p%20q.png").exists());
-            let (body, _) = read("example.com/p%20q.png").await.unwrap();
-            assert_eq!(body, b"img");
+    // --- staying inside the cache folder ----------------------------------
+
+    /// What a hostile page can put into a URL to climb out of its folder.
+    const CLIMBING_URLS: &[&str] = &[
+        "https://evil.example/..%2F..%2Fsecret",
+        "https://evil.example/..%2f..%2fsecret",
+        "https://evil.example/..%5C..%5Csecret",
+        "https://evil.example/a/..%2F..%2F..%2Fsecret",
+        "https://evil.example/%2Fetc%2Fpasswd",
+        "https://evil.example/C:%5CWindows%5Csystem.ini",
+        "https://evil.example/C%3A",
+        "https://evil.example/%5C%5Cserver%5Cshare",
+        "https://evil.example/%2e%2e%2fsecret",
+        "https://evil.example/..%00%2Fsecret",
+        "https://evil.example/..%2F..%2Fsecret?v=1",
+        "https://evil.example/a.js?..%2F..%2Fsecret",
+        "https://../secret",
+        "https://./secret",
+    ];
+
+    #[test]
+    fn no_url_leaves_the_cache_folder() {
+        for url in CLIMBING_URLS {
+            let Ok(key) = CacheKey::from_url(url) else {
+                continue;
+            };
+            assert!(key.names.len() >= 2, "{url}: {:?}", key.names);
+            for name in &key.names {
+                assert!(is_plain_name(name), "{url}: {name:?}");
+            }
+            let path = key.body_path(Path::new("/root"));
+            assert!(
+                path.strip_prefix("/root")
+                    .unwrap()
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_))),
+                "{url}: {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_urls_cannot_touch_files_outside_the_cache() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("overrides");
+        std::fs::create_dir_all(root.join("evil.example")).unwrap();
+        std::fs::write(home.path().join("secret"), b"private").unwrap();
+        std::fs::write(
+            home.path().join("secret.meta.json"),
+            serde_json::to_vec(&meta_for("https://evil.example/")).unwrap(),
+        )
+        .unwrap();
+
+        for url in CLIMBING_URLS {
+            let Ok(key) = CacheKey::from_url(url) else {
+                continue;
+            };
+            let leaked = read_from(&root, &key).map(|(body, _)| body);
+            assert_ne!(leaked.as_deref(), Some(&b"private"[..]), "{url}");
+            let _ = write_to(&root, &key, b"attacker", &meta_for(url));
+        }
+
+        assert_eq!(
+            std::fs::read(home.path().join("secret")).unwrap(),
+            b"private"
+        );
+        let mut outside: Vec<_> = std::fs::read_dir(home.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        outside.sort();
+        assert_eq!(outside, ["overrides", "secret", "secret.meta.json"]);
+    }
+
+    #[test]
+    fn segments_become_single_names_on_both_systems() {
+        for (segment, mac, windows) in [
+            ("a%2Fb", "a%2Fb", "a%2Fb"),
+            ("a%5Cb", "a\\b", "a%5Cb"),
+            ("..", "%2E%2E", "%2E%2E"),
+            (".", "%2E", "%2E"),
+            ("a%00b%0Ac", "a%00b%0Ac", "a%00b%0Ac"),
+            ("preview:1.png", "preview:1.png", "preview%3A1.png"),
+            ("a%3Fb%2Ac", "a?b*c", "a%3Fb%2Ac"),
+            ("name.", "name.", "name%2E"),
+            ("name%20", "name ", "name%20"),
+            ("aux.js", "aux.js", "%61ux.js"),
+            ("COM1", "COM1", "%43OM1"),
+            ("nul%20.txt", "nul .txt", "%6Eul .txt"),
+            ("common.js", "common.js", "common.js"),
+            ("com10.js", "com10.js", "com10.js"),
+            (
+                "%E4%B8%AD%E6%96%87.js",
+                "\u{4e2d}\u{6587}.js",
+                "\u{4e2d}\u{6587}.js",
+            ),
+        ] {
+            assert_eq!(file_name_for(segment, false), mac, "macOS {segment}");
+            assert_eq!(file_name_for(segment, true), windows, "Windows {segment}");
+        }
+    }
+
+    // --- reading and writing ----------------------------------------------
+
+    #[test]
+    fn a_stored_response_comes_back_unchanged() {
+        let root = TempDir::new().unwrap();
+        let url = "https://api.example.com/data?id=7";
+        let mut meta = meta_for(url);
+        meta.forwarded_headers = vec![
+            ("Access-Control-Allow-Origin".into(), "*".into()),
+            ("Vary".into(), "Accept-Encoding".into()),
+        ];
+
+        let outcome = write_to(root.path(), &key(url), b"{}", &meta).unwrap();
+
+        assert_eq!(outcome, WriteOutcome::Stored);
+        assert_eq!(
+            read_from(root.path(), &key(url)),
+            Some((b"{}".to_vec(), meta))
+        );
+        assert_eq!(load(&root, "https://api.example.com/data?id=8"), None);
+    }
+
+    #[test]
+    fn a_response_never_replaces_a_file() {
+        let root = TempDir::new().unwrap();
+        let url = "https://x.com/app.js";
+        store(&root, url, b"from the site");
+        let file = root.path().join("x.com/app.js");
+        std::fs::write(&file, b"edited").unwrap();
+
+        assert_eq!(store(&root, url, b"newer"), WriteOutcome::KeptExisting);
+        assert_eq!(load(&root, url).unwrap(), b"edited");
+
+        // Losing or breaking the sidecar must not cost the user their edit.
+        for broken in [None, Some("{ not json")] {
+            let sidecar = root.path().join("x.com/app.js.meta.json");
+            match broken {
+                None => std::fs::remove_file(&sidecar).unwrap(),
+                Some(text) => std::fs::write(&sidecar, text).unwrap(),
+            }
+            assert_eq!(store(&root, url, b"newer"), WriteOutcome::KeptExisting);
+            let (body, meta) = read_from(root.path(), &key(url)).unwrap();
+            assert_eq!(body, b"edited");
+            assert_eq!(
+                meta.content_type.as_deref(),
+                Some("text/javascript; charset=utf-8")
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_a_body_fetches_it_again() {
+        let root = TempDir::new().unwrap();
+        let url = "https://x.com/app.js";
+        store(&root, url, b"old");
+        std::fs::remove_file(root.path().join("x.com/app.js")).unwrap();
+
+        assert_eq!(load(&root, url), None);
+        assert_eq!(store(&root, url, b"new"), WriteOutcome::Stored);
+        assert_eq!(load(&root, url).unwrap(), b"new");
+    }
+
+    #[test]
+    fn files_dropped_in_by_hand_are_served() {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("x.com")).unwrap();
+        for name in ["mine.css", ".DS_Store", "._mine.css"] {
+            std::fs::write(root.path().join("x.com").join(name), b"x").unwrap();
+        }
+
+        let (body, meta) = read_from(root.path(), &key("https://x.com/mine.css")).unwrap();
+        assert_eq!(body, b"x");
+        assert_eq!(
+            meta.content_type.as_deref(),
+            Some("text/css; charset=utf-8")
+        );
+        assert_eq!(load(&root, "https://x.com/.DS_Store"), None);
+        assert_eq!(load(&root, "https://x.com/._mine.css"), None);
+    }
+
+    #[test]
+    fn a_file_only_answers_the_url_it_was_saved_for() {
+        // Pairs that share one file: `//`, `/` and `index.html`, encoded
+        // slashes, and letter case on the default macOS and Windows disks.
+        for (saved, asked) in [
+            ("https://x.com//a.js", "https://x.com/a.js"),
+            ("https://x.com/docs/", "https://x.com/docs/index.html"),
+            ("https://x.com/a%2Fb", "https://x.com/a%252Fb"),
+            ("https://x.com/A.js", "https://x.com/a.js"),
+        ] {
+            let root = TempDir::new().unwrap();
+            store(&root, saved, b"saved");
+            assert_eq!(load(&root, asked), None, "{asked} got {saved}");
+            store(&root, asked, b"asked");
+            assert_eq!(
+                load(&root, saved).unwrap(),
+                b"saved",
+                "{asked} replaced {saved}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_responses_never_answer_https() {
+        let root = TempDir::new().unwrap();
+        store(&root, "http://x.com/a.js", b"anyone could have sent this");
+        assert_eq!(load(&root, "https://x.com/a.js"), None);
+        assert!(load(&root, "http://x.com/a.js").is_some());
+
+        store(&root, "https://x.com/b.js", b"authentic");
+        assert_eq!(load(&root, "http://x.com/b.js").unwrap(), b"authentic");
+    }
+
+    #[test]
+    fn a_body_is_never_taken_for_a_sidecar() {
+        let root = TempDir::new().unwrap();
+        let planted = serde_json::to_vec(&Metadata {
+            content_type: Some("text/html".to_string()),
+            ..meta_for("https://x.com/note.txt")
         })
-        .await;
+        .unwrap();
+        for url in [
+            "https://x.com/note.txt.meta.json",
+            "https://x.com/note.txt.META.json",
+            "https://x.com/note.txt.meta%2Ejson",
+        ] {
+            store(&root, url, &planted);
+        }
+        assert!(!root.path().join("x.com/note.txt.meta.json").exists());
 
-        // 12) forwarded_headers round-trip: write a sidecar containing CORS /
-        //     Cache-Control / Vary entries and verify read returns them as a
-        //     Vec<(String, String)> with order preserved. This is the cache
-        //     HIT replay path's source of truth.
-        with_temp_root(|_root| async move {
-            let mut m = meta_for("https://api.example.com/data");
-            m.forwarded_headers = vec![
-                (
-                    "Access-Control-Allow-Origin".to_string(),
-                    "https://app.example.com".to_string(),
-                ),
-                ("Cache-Control".to_string(), "max-age=3600".to_string()),
-                ("Vary".to_string(), "Accept-Encoding".to_string()),
-            ];
-            write("api.example.com/data", b"{}", &m).await.unwrap();
-            let (_body, got) = read("api.example.com/data").await.unwrap();
-            assert_eq!(got.forwarded_headers, m.forwarded_headers);
-        })
-        .await;
+        store(&root, "https://x.com/note.txt", b"note");
+        let (_, meta) = read_from(root.path(), &key("https://x.com/note.txt")).unwrap();
+        assert_eq!(meta.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(
+            load(&root, "https://x.com/note.txt.meta.json").unwrap(),
+            planted
+        );
+    }
 
-        // 13) Backward-compat: a sidecar written before the
-        //     `forwarded_headers` field existed must still deserialise. The
-        //     `#[serde(default)]` attribute makes the field optional and
-        //     falls back to an empty Vec — old entries on disk continue to
-        //     work, just without HIT-path header replay until they're
-        //     refreshed.
-        with_temp_root(|root| async move {
-            let body_target = root.join("legacy.example.com/old.txt");
-            tokio::fs::create_dir_all(body_target.parent().unwrap())
-                .await
-                .unwrap();
-            tokio::fs::write(&body_target, b"legacy").await.unwrap();
-            // Hand-crafted JSON missing `forwarded_headers` — mirrors a
-            // sidecar produced by an older pouch build.
-            let legacy_json = br#"{
+    /// Up to 2.1.4 the port was not part of the folder name. Those files may
+    /// have been edited, so they still count.
+    #[test]
+    fn files_saved_without_the_port_are_still_found() {
+        let root = TempDir::new().unwrap();
+        let url = "http://localhost:3000/app.js";
+        let old = root.path().join("localhost/app.js");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"edited").unwrap();
+        std::fs::write(
+            sidecar_path(&old),
+            serde_json::to_vec(&meta_for(url)).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(load(&root, url).unwrap(), b"edited");
+        assert_eq!(load(&root, "http://localhost:4000/app.js"), None);
+    }
+
+    /// Sidecars from before `forwarded_headers` existed must stay readable.
+    #[test]
+    fn old_sidecars_stay_readable() {
+        let root = TempDir::new().unwrap();
+        let body = root.path().join("legacy.example.com/old.txt");
+        std::fs::create_dir_all(body.parent().unwrap()).unwrap();
+        std::fs::write(&body, b"legacy").unwrap();
+        std::fs::write(
+            sidecar_path(&body),
+            br#"{
                 "original_url": "https://legacy.example.com/old.txt",
                 "content_type": "text/plain",
                 "etag": null,
                 "last_modified": null,
                 "saved_at": "2026-05-01T00:00:00Z"
-            }"#;
-            tokio::fs::write(
-                root.join("legacy.example.com/old.txt.meta.json"),
-                legacy_json,
-            )
-            .await
-            .unwrap();
-            let (body, meta) = read("legacy.example.com/old.txt").await.unwrap();
-            assert_eq!(body, b"legacy");
-            assert!(
-                meta.forwarded_headers.is_empty(),
-                "legacy sidecar must default to empty forwarded_headers, got {:?}",
-                meta.forwarded_headers
+            }"#,
+        )
+        .unwrap();
+
+        let (body, meta) =
+            read_from(root.path(), &key("https://legacy.example.com/old.txt")).unwrap();
+        assert_eq!(body, b"legacy");
+        assert_eq!(meta.content_type.as_deref(), Some("text/plain"));
+        assert!(meta.forwarded_headers.is_empty());
+    }
+
+    /// Two responses racing for one file: whichever wins, its headers win too.
+    #[test]
+    fn racing_writes_keep_body_and_sidecar_together() {
+        let root = TempDir::new().unwrap();
+        let url = "https://x.com/race.js";
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let root = root.path();
+                scope.spawn(move || {
+                    let mut meta = meta_for(url);
+                    meta.etag = Some(i.to_string());
+                    write_to(root, &key(url), i.to_string().as_bytes(), &meta).unwrap();
+                });
+            }
+        });
+        let (body, meta) = read_from(root.path(), &key(url)).unwrap();
+        assert_eq!(String::from_utf8(body).ok(), meta.etag);
+        assert_eq!(
+            std::fs::read_dir(root.path().join("x.com"))
+                .unwrap()
+                .count(),
+            2
+        );
+    }
+
+    // --- Cache-Control ----------------------------------------------------
+
+    #[test]
+    fn cache_control_decides_what_is_stored() {
+        for stored in [None, Some("public"), Some("max-age=300")] {
+            assert_eq!(should_cache(stored), CachePolicy::Store, "{stored:?}");
+        }
+        for (header, reason) in [
+            ("no-store", "no-store"),
+            ("No-Store", "no-store"),
+            ("private, max-age=300", "private"),
+            ("no-cache", "no-cache"),
+            ("max-age=0", "max-age=0"),
+            ("s-maxage=0", "s-maxage=0"),
+        ] {
+            assert_eq!(
+                should_cache(Some(header)),
+                CachePolicy::Skip { reason },
+                "{header}"
             );
-            assert_eq!(meta.content_type.as_deref(), Some("text/plain"));
-        })
-        .await;
+        }
     }
 }

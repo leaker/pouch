@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::cache_store::{self, CachePolicy, Metadata};
+use crate::cache_store::{self, CacheKey, CachePolicy, Metadata, WriteOutcome};
 use crate::hook::ignore_filter;
 use crate::hook::protocol_bypass;
 use crate::hook::websocket;
@@ -58,7 +58,7 @@ struct RequestMeta {
     id: u64,
     method: http::Method,
     url: String,
-    cache_key: String,
+    cache_key: CacheKey,
     started_at: Instant,
     request_version: http::Version,
     handle_request_ms: u128,
@@ -249,7 +249,7 @@ impl HttpHandler for PouchHandler {
         // Derive cache key. URLs without a host (rare on the proxy path —
         // would require a malformed CONNECT) bypass.
         let cache_key_started_at = Instant::now();
-        let cache_key = match cache_store::cache_key_from_url(&url_str) {
+        let cache_key = match CacheKey::from_url(&url_str) {
             Ok(k) => k,
             Err(e) => {
                 let cache_key_ms = elapsed_ms(cache_key_started_at);
@@ -555,29 +555,41 @@ impl HttpHandler for PouchHandler {
                         forwarded_headers: sidecar_headers,
                     };
                     let cache_write_started_at = Instant::now();
-                    if let Err(e) =
-                        cache_store::write(&meta.cache_key, &body_bytes, &metadata).await
-                    {
-                        cache_write_ms = Some(elapsed_ms(cache_write_started_at));
-                        cache_decision = "store_failed".to_string();
-                        tracing::warn!(
-                            target: "hook",
-                            "[mitm] cache write failed id={} key={} err={} cache_write_ms={} (serving fresh response anyway)",
-                            meta.id,
-                            meta.cache_key,
-                            e,
-                            cache_write_ms.unwrap_or_default()
-                        );
-                    } else {
-                        cache_write_ms = Some(elapsed_ms(cache_write_started_at));
-                        tracing::info!(
-                            target: "hook",
-                            "[mitm] STORED id={} url={} key={} bytes={}",
-                            meta.id,
-                            short_url(&meta.url),
-                            meta.cache_key,
-                            body_bytes.len()
-                        );
+                    let outcome =
+                        cache_store::write(&meta.cache_key, &body_bytes, &metadata).await;
+                    cache_write_ms = Some(elapsed_ms(cache_write_started_at));
+                    match outcome {
+                        Err(e) => {
+                            cache_decision = "store_failed".to_string();
+                            tracing::warn!(
+                                target: "hook",
+                                "[mitm] cache write failed id={} key={} err={} cache_write_ms={} (serving fresh response anyway)",
+                                meta.id,
+                                meta.cache_key,
+                                e,
+                                cache_write_ms.unwrap_or_default()
+                            );
+                        }
+                        Ok(WriteOutcome::KeptExisting) => {
+                            cache_decision = "kept_existing".to_string();
+                            tracing::debug!(
+                                target: "hook",
+                                "[mitm] kept existing file id={} url={} key={}",
+                                meta.id,
+                                short_url(&meta.url),
+                                meta.cache_key
+                            );
+                        }
+                        Ok(WriteOutcome::Stored) => {
+                            tracing::info!(
+                                target: "hook",
+                                "[mitm] STORED id={} url={} key={} bytes={}",
+                                meta.id,
+                                short_url(&meta.url),
+                                meta.cache_key,
+                                body_bytes.len()
+                            );
+                        }
                     }
                 }
             }

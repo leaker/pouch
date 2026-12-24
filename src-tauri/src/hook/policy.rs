@@ -29,7 +29,7 @@ use std::time::Duration;
 use chrono::Utc;
 use tracing::{debug, info, trace, warn};
 
-use crate::cache_store::{self, CachePolicy, Metadata};
+use crate::cache_store::{self, CacheKey, CachePolicy, Metadata, WriteOutcome};
 use crate::hook::ignore_filter;
 use crate::hook::protocol_bypass;
 use crate::http_fetcher;
@@ -195,7 +195,7 @@ pub async fn evaluate(url: &str, request_headers: &http::HeaderMap) -> Decision 
     }
 
     // 2. Derive a cache key. URLs without a host (file://, data:, etc.) bypass.
-    let cache_key = match cache_store::cache_key_from_url(url) {
+    let cache_key = match CacheKey::from_url(url) {
         Ok(k) => k,
         Err(e) => {
             warn!(target: "hook", "BYPASS reason=cache_key_error url={} err={}", url, e);
@@ -288,7 +288,7 @@ async fn fetch_only(url: &str, request_headers: &http::HeaderMap) -> Decision {
 /// Fetch a URL upstream and write it through to the cache before returning.
 async fn fetch_and_cache(
     url: &str,
-    cache_key: &str,
+    cache_key: &CacheKey,
     request_headers: &http::HeaderMap,
 ) -> Decision {
     let response = match run_fetch(url, request_headers).await {
@@ -372,20 +372,24 @@ async fn fetch_and_cache(
                     saved_at: Utc::now().to_rfc3339(),
                     forwarded_headers: forwarded_for_sidecar,
                 };
-                if let Err(e) = cache_store::write(cache_key, &body_bytes, &meta).await {
-                    warn!(
+                match cache_store::write(cache_key, &body_bytes, &meta).await {
+                    Err(e) => warn!(
                         target: "hook",
                         "MISS write_failed key={} err={} (serving fresh response anyway)",
                         cache_key, e
-                    );
-                } else {
-                    info!(
+                    ),
+                    Ok(WriteOutcome::KeptExisting) => debug!(
+                        target: "hook",
+                        "MISS key={} kept existing file",
+                        cache_key
+                    ),
+                    Ok(WriteOutcome::Stored) => info!(
                         target: "hook",
                         "MISS key={} bytes={} ct={:?}",
                         cache_key,
                         body_bytes.len(),
                         content_type
-                    );
+                    ),
                 }
             }
         }
@@ -556,7 +560,7 @@ mod tests {
         });
 
         let url = format!("http://{addr}/empty-policy-response.txt");
-        let cache_key = cache_store::cache_key_from_url(&url).expect("cache key");
+        let cache_key = CacheKey::from_url(&url).expect("cache key");
         let decision = evaluate(&url, &HeaderMap::new()).await;
         server.await.expect("server task");
 
@@ -575,7 +579,7 @@ mod tests {
             "empty response bodies must not be persisted"
         );
         assert!(
-            !temp_root.path().join(&cache_key).exists(),
+            !temp_root.path().join(cache_key.to_string()).exists(),
             "cache body file should not exist for empty responses"
         );
         assert!(
