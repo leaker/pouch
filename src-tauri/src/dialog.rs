@@ -4,7 +4,7 @@
 //! - The "New Window" prompt (macOS) is a native `NSAlert` carrying an
 //!   `NSComboBox` that asks for an http(s) URL and, on OK, opens it as an
 //!   additional `WebviewWindow`. Its dropdown lists the recently submitted
-//!   URLs (persisted by [`crate::storage`]).
+//!   URLs ([`crate::recent`]).
 
 #[cfg(target_os = "macos")]
 use rfd::MessageLevel;
@@ -118,7 +118,7 @@ pub fn show_new_window_dialog(app: &AppHandle) {
     match crate::window::open(app, url) {
         // Recorded as typed rather than as parsed, so that the dropdown shows
         // what the user knows (without a trailing slash they never wrote).
-        Ok(_) => crate::storage::add_recent_url(trimmed),
+        Ok(_) => crate::recent::add(trimmed),
         Err(e) => tracing::warn!(target: "hook", "[new-window] no window: {e}"),
     }
 }
@@ -189,7 +189,7 @@ fn prompt_url_via_alert(title: &str, info: &str) -> Option<String> {
         combobox.setNumberOfVisibleItems(COMBOBOX_VISIBLE_ITEMS);
 
         // Populate the dropdown with the persisted history (most-recent
-        // first — see `storage::load_recent_urls`). Each
+        // first — see `recent::urls`). Each
         // `addItemWithObjectValue:` call takes any `id` (Objective-C
         // object reference); we pass `NSString`s, the natural object value
         // for a URL-typed combobox. We hold the `NSString`s in a `Vec` so
@@ -200,7 +200,7 @@ fn prompt_url_via_alert(title: &str, info: &str) -> Option<String> {
         // the `Vec` could in principle drop before `runModal`; keeping it
         // until the end of the unsafe block is the conservatively-safe
         // choice and costs nothing.)
-        let recent = crate::storage::load_recent_urls();
+        let recent = crate::recent::urls();
         let _ns_recent: Vec<Retained<NSString>> = recent
             .iter()
             .map(|url| {

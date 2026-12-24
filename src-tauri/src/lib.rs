@@ -18,6 +18,8 @@ pub mod inject;
 pub mod migrate;
 #[cfg(target_os = "macos")]
 mod mitm;
+#[cfg(target_os = "macos")]
+mod recent;
 pub mod storage;
 #[cfg(target_os = "macos")]
 mod titlebar;
@@ -38,7 +40,6 @@ use tauri::{Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::storage::WindowState;
 use crate::util::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
 use tracing_subscriber::{fmt::time::LocalTime, EnvFilter};
 
@@ -545,13 +546,26 @@ pub fn run() {
     }
 }
 
+/// Where the last window was, for `Inherit`.
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, Copy)]
+struct WindowState {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+const WINDOW_STATE: &str = "window_state";
+
 /// Apply `WindowDimensions::Mode(Inherit)` to a `WebviewWindowBuilder`:
-/// load the persisted [`storage::WindowState`] from `storage.db` and
+/// load the persisted [`WindowState`] from `storage.db` and
 /// re-apply its position / size / maximised / fullscreen mode. Falls back to
 /// the `Default` mode geometry (1280x960, not maximised, not fullscreen)
 /// when no state has been recorded yet — typical on first launch, also the
 /// path taken when `storage.db` is corrupt or unreadable (see
-/// [`storage::load_window_state`] failure-mode contract).
+/// [`storage::get`] failure-mode contract).
 ///
 /// (Multi-window users with `Inherit` see every window stack at the same
 /// recorded position; this matches how the other modes — Default / Maximized /
@@ -559,7 +573,7 @@ pub fn run() {
 pub(crate) fn apply_inherit_mode<R: tauri::Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
 ) -> WebviewWindowBuilder<'_, R, M> {
-    match storage::load_window_state() {
+    match storage::get::<WindowState>(WINDOW_STATE) {
         Some(state) if state.width > 0 && state.height > 0 => builder
             .position(f64::from(state.x), f64::from(state.y))
             .inner_size(f64::from(state.width), f64::from(state.height))
@@ -659,7 +673,7 @@ fn schedule_save_state(window: &WebviewWindow, label: &str) {
         // (rare — unlikely the runtime would fail to spawn here) just
         // logs and moves on; window-state persistence is a UX nicety.
         if let Err(e) = tauri::async_runtime::spawn_blocking(move || {
-            storage::save_window_state(state);
+            storage::set(WINDOW_STATE, &state);
         })
         .await
         {
@@ -672,7 +686,7 @@ fn schedule_save_state(window: &WebviewWindow, label: &str) {
 }
 
 /// Snapshot the current geometry / mode of `window` into a
-/// [`storage::WindowState`]. Returns `Err` if any of the underlying Tauri
+/// [`WindowState`]. Returns `Err` if any of the underlying Tauri
 /// calls fails — `outer_position` / `inner_size` round-trip through the
 /// platform window manager and can return an error if the window has been
 /// destroyed mid-flight (rare but possible: an `is_*` query racing the
