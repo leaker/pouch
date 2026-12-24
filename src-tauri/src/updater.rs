@@ -200,7 +200,6 @@ async fn check_interactive_macos(app: AppHandle) {
             // remote" — soften that to a generic try-again message
             // with an "Open release page" escape hatch.
             warn!(target: "hook", "[updater] interactive check failed: {e}");
-            use tauri_plugin_shell::ShellExt;
             let proceed = ask_dialog(
                 &app,
                 "Update check failed",
@@ -210,22 +209,22 @@ async fn check_interactive_macos(app: AppHandle) {
             )
             .await;
             if proceed {
-                // `Shell::open` is deprecated in favour of
-                // tauri-plugin-opener, but the Windows
-                // `prompt_windows_update` path above still calls it the
-                // same way — keeping both call sites consistent until
-                // we migrate both together. Silence the deprecation
-                // warning locally so `-D warnings` clippy stays green.
-                #[allow(deprecated)]
-                let open_result = app.shell().open(RELEASES_URL, None);
-                if let Err(open_err) = open_result {
-                    warn!(
-                        target: "hook",
-                        "[updater] shell open {RELEASES_URL} failed: {open_err}"
-                    );
-                }
+                open_releases_page();
             }
         }
+    }
+}
+
+/// Open the releases page in the user's default browser.
+///
+/// This calls the opener crate directly instead of registering its plugin:
+/// the plugin also adds a script to every page that takes over clicks on
+/// links, and Pouch must not change how the pages it hosts behave.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn open_releases_page() {
+    match tauri_plugin_opener::open_url(RELEASES_URL, None::<&str>) {
+        Ok(()) => info!(target: "hook", "[updater] opened {RELEASES_URL}"),
+        Err(e) => warn!(target: "hook", "[updater] could not open {RELEASES_URL}: {e}"),
     }
 }
 
@@ -359,7 +358,6 @@ async fn fetch_latest_version() -> Option<String> {
 #[cfg(target_os = "windows")]
 async fn prompt_windows_update(app: AppHandle, version: String) {
     use tauri_plugin_clipboard_manager::ClipboardExt;
-    use tauri_plugin_shell::ShellExt;
 
     let title = "Update available";
 
@@ -371,7 +369,7 @@ async fn prompt_windows_update(app: AppHandle, version: String) {
                     target: "hook",
                     "[updater] clipboard write failed: {e}; falling back to release-page open"
                 );
-                let _ = app.shell().open(RELEASES_URL, None);
+                open_releases_page();
             } else {
                 info!(target: "hook", "[updater] copied scoop update command to clipboard");
             }
@@ -382,11 +380,7 @@ async fn prompt_windows_update(app: AppHandle, version: String) {
         let message =
             format!("Pouch v{version} is available. Download the latest release from GitHub.");
         if ask_dialog(&app, title, &message, "Open release page", "Later").await {
-            if let Err(e) = app.shell().open(RELEASES_URL, None) {
-                warn!(target: "hook", "[updater] shell open {RELEASES_URL} failed: {e}");
-            } else {
-                info!(target: "hook", "[updater] opened release page for v{version} (portable)");
-            }
+            open_releases_page();
         } else {
             info!(target: "hook", "[updater] user deferred v{version} (portable)");
         }

@@ -1,0 +1,4 @@
+# Check text files out with LF on every system. The Windows CI runner would
+# otherwise convert them to CRLF, which breaks shell scripts and tests that
+# compare file contents.
+* text=auto eol=lf

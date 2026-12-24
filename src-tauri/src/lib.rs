@@ -49,9 +49,10 @@ pub mod util;
 use tauri::menu::{
     AboutMetadata, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
 };
+#[cfg(target_os = "macos")]
+use tauri::AppHandle;
 use tauri::{
-    webview::PageLoadEvent, AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    webview::PageLoadEvent, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,7 +125,6 @@ const MENU_ID_REVEAL_FOLDER: &str = "pouch.reveal_folder";
 #[cfg(target_os = "macos")]
 const MENU_ID_RELOAD: &str = "pouch.reload";
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
     install_panic_hook();
@@ -142,15 +142,7 @@ pub fn run() {
         // hand-rolled NSAlert in `dialog.rs` (text-input prompt) is
         // macOS-only and still preferred there for the comboboxed URL
         // entry — see that file's module doc for the rationale.
-        .plugin(tauri_plugin_dialog::init())
-        // Shell::open is used by the updater UI on both platforms:
-        //   - Windows portable "Open release page" button in
-        //     `updater::prompt_windows_update`.
-        //   - macOS "Open release page" button on the friendly
-        //     check-failed dialog in `updater::check_interactive_macos`
-        //     (rc cycle latest.json 404 fallback, etc.).
-        // Registering cross-platform keeps both paths self-contained.
-        .plugin(tauri_plugin_shell::init());
+        .plugin(tauri_plugin_dialog::init());
 
     // Windows-only: clipboard plugin backs the Scoop "Copy command"
     // button in `updater::prompt_windows_update` — writes
@@ -1247,6 +1239,20 @@ fn is_app_target_directive(value: &str) -> bool {
         .any(|app_target| target == *app_target || target.starts_with(&format!("{app_target}::")))
 }
 
+/// Install a process-wide panic hook that funnels panics through `tracing`
+/// (target `hook`, level `error`) so panics on background threads —
+/// `mitm-tokio` workers (macOS) / `hook-tokio` workers (Windows), Tauri
+/// event listeners, the WebView2 `WebResourceRequested` handler — surface
+/// in the standard log stream instead of being silently swallowed when the
+/// default hook's stderr message races with the close path. Keeps the
+/// panic location/payload but does **not** abort: matches the default
+/// hook's "log + unwind" semantics.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        tracing::error!(target: "hook", "[panic] {info}");
+    }));
+}
+
 #[cfg(test)]
 mod tracing_filter_tests {
     use super::{app_log_filter_directives, DEFAULT_APP_LOG_FILTER};
@@ -1299,18 +1305,4 @@ mod tracing_filter_tests {
         assert_eq!(filter, DEFAULT_APP_LOG_FILTER);
         EnvFilter::try_new(filter).expect("fallback app log filter should parse");
     }
-}
-
-/// Install a process-wide panic hook that funnels panics through `tracing`
-/// (target `hook`, level `error`) so panics on background threads —
-/// `mitm-tokio` workers (macOS) / `hook-tokio` workers (Windows), Tauri
-/// event listeners, the WebView2 `WebResourceRequested` handler — surface
-/// in the standard log stream instead of being silently swallowed when the
-/// default hook's stderr message races with the close path. Keeps the
-/// panic location/payload but does **not** abort: matches the default
-/// hook's "log + unwind" semantics.
-fn install_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
-        tracing::error!(target: "hook", "[panic] {info}");
-    }));
 }

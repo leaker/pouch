@@ -212,7 +212,7 @@ Drag `Pouch.app` to the Trash. Remove `~/Library/Application Support/Pouch/` if 
 
 ## Build from source
 
-Requires the Rust toolchain and the [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
+Requires [rustup](https://rustup.rs/), the Tauri CLI (`cargo install tauri-cli --locked`), and the [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform. rustup installs the Rust version named in `rust-toolchain.toml` on first use.
 
 ```bash
 git clone https://github.com/leaker/pouch
@@ -226,6 +226,8 @@ cargo bundle-universal  # universal macOS .dmg, matches CI's release artifact
 ```
 
 See `.cargo/config.toml` for the full alias list.
+
+Before sending a change, run `scripts/check.sh`. It runs the same checks as CI (format, clippy, tests), and from an Apple Silicon Mac it also checks the Windows build. The top of the script lists the tools it needs.
 
 ## License
 

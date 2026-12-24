@@ -12,21 +12,24 @@ It is intended for the maintainer. End users do not need to read this.
 
 1. Bump the version in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`,
    and `src-tauri/Cargo.lock` to `X.Y.Z`.
-2. Commit, then tag:
+2. Run `scripts/check.sh`. CI runs the same format, clippy and test checks on
+   macOS and Windows and does not build a release unless they pass. The top of
+   the script lists what to install once.
+3. Commit, then tag:
    ```bash
    git commit -am "chore: bump version to X.Y.Z"
    git tag vX.Y.Z
    ```
-3. Push the commit AND the tag:
+4. Push the commit AND the tag:
    ```bash
    git push origin main
    git push origin vX.Y.Z
    ```
-4. The tag build first verifies that the tag version matches the checked-in
+5. The tag build first verifies that the tag version matches the checked-in
    versions in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and
    `src-tauri/Cargo.lock`; the macOS build also verifies the generated app
    bundle `Info.plist` before publishing artifacts.
-5. Wait. From here everything is automated:
+6. Wait. From here everything is automated:
    - The tag push triggers `.github/workflows/build.yml`, which builds the
      macOS `.dmg` (signed + notarized) and Windows `.exe` / `.zip`, then
      publishes a GitHub Release with all three assets attached.
@@ -35,10 +38,10 @@ It is intended for the maintainer. End users do not need to read this.
      `Pouch-X.Y.Z.dmg` + `Pouch-X.Y.Z.zip` artifacts and pushes a
      `pouch: bump to X.Y.Z` commit to `leaker/homebrew-tap` and
      `leaker/scoop-bucket`.
-6. End users running `brew upgrade --cask pouch` or `scoop update pouch`
+7. End users running `brew upgrade --cask pouch` or `scoop update pouch`
    now resolve to the new version within seconds.
 
-The whole flow is hands-off after step 3. If anything goes wrong at the
+The whole flow is hands-off after step 4. If anything goes wrong at the
 bump stage you can re-run it manually — see [Manual / backfill bump](#manual--backfill-bump)
 below.
 

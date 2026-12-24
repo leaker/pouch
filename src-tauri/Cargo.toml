@@ -12,7 +12,6 @@ rust-version = "1.77.2"
 
 [lib]
 name = "pouch_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.6.1", features = [] }
@@ -46,14 +45,10 @@ serde_json = "1"
 # dep adds no extra compilation; only changes which crate "owns" the edge
 # in the dep graph.
 toml = "0.8"
-# Shell::open used by the updater UI on both platforms — Windows portable
-# "Open release page" button (see `updater::prompt_windows_update`) and
-# macOS "Open release page" button on the interactive check-failed dialog
-# (see `updater::check_interactive_macos`). Promoted from a Windows-only
-# dep to a shared dep so the macOS friendly-error path can use it too.
-# clipboard-manager stays Windows-only — macOS never needs to copy a
-# scoop command.
-tauri-plugin-shell = "2"
+# Opens the releases page in the default browser from the update dialogs.
+# Only the crate's `open_url` function is used; the plugin itself is not
+# registered (see `updater::open_releases_page`).
+tauri-plugin-opener = "2"
 tokio = { version = "1", features = ["fs", "sync", "io-util", "macros", "rt-multi-thread"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "stream", "gzip", "brotli", "deflate", "cookies"] }
 regex = "1"
@@ -77,9 +72,7 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 # Clipboard write for the Windows "soft" update notice — copies
 # `scoop update pouch` to the clipboard for Scoop installs. macOS uses
 # tauri-plugin-updater's full download-and-install flow and never reaches
-# this path, so the dep stays Windows-only. (`tauri-plugin-shell` used to
-# live here too but moved to the shared `[dependencies]` table once the
-# macOS check-failed dialog grew its own "Open release page" button.)
+# this path, so the dep stays Windows-only.
 tauri-plugin-clipboard-manager = "2"
 webview2-com = "0.38"
 # `Win32_UI_Shell` is required for `SHCreateMemStream` (used by phase H to

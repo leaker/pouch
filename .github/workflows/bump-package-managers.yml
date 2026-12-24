@@ -132,7 +132,7 @@ jobs:
       # Homebrew tap bump.
       # ----------------------------------------------------------------------
       - name: Checkout homebrew-tap
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: leaker/homebrew-tap
           token: ${{ secrets.PACKAGE_MANAGER_BUMP_TOKEN }}
@@ -181,7 +181,7 @@ jobs:
       # matching the wrong key.
       # ----------------------------------------------------------------------
       - name: Checkout scoop-bucket
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: leaker/scoop-bucket
           token: ${{ secrets.PACKAGE_MANAGER_BUMP_TOKEN }}

@@ -3,10 +3,15 @@
 #
 # What this workflow does
 # -----------------------
+#   - On every trigger:
+#       run `scripts/check.sh native` (format, clippy, tests) on a macOS
+#       (Apple Silicon) and a Windows runner. A release is only built after
+#       these pass. `scripts/check.sh` runs the same checks locally, for both
+#       systems, so run it before pushing.
+#
 #   - On push to `main` and on pull_request targeting `main`:
-#       run a fast `cargo check` on macOS (Apple Silicon) and Windows runners.
-#       No bundling, no signing, no notarization, no artifact upload, no
-#       Release. This is purely a "does the tree still compile?" smoke test.
+#       nothing else. No bundling, no signing, no notarization, no artifact
+#       upload, no Release.
 #
 #   - On push of a tag matching `v*` (e.g. `v0.1.0`, `v1.2.3-rc1`) OR on
 #       manual `workflow_dispatch`:
@@ -115,7 +120,8 @@
 #       leaker/homebrew-tap and leaker/scoop-bucket. Do not use the default
 #       GITHUB_TOKEN for these downstream repos.
 #
-# Tooling versions are pinned to current stable major tags. Bump deliberately.
+# Actions are pinned to current stable major tags and Rust to the version in
+# `rust-toolchain.toml`. Bump deliberately.
 # =============================================================================
 
 name: build
@@ -148,7 +154,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Compare tag with checked-in version files
         env:
@@ -204,12 +210,11 @@ jobs:
   # macOS build.
   #
   # Two modes, gated by the trigger:
-  #   - main / PR  -> fast `cargo check` smoke test only (no bundle, no sign,
-  #                   no notarize, no upload). Just confirms the tree compiles
-  #                   on Apple Silicon.
-  #   - v* tag / workflow_dispatch -> full release path: signed + notarized
-  #                   .dmg via tauri-action, then upload-artifact for the
-  #                   release job to pick up.
+  #   - main / PR  -> format, clippy and tests only (no bundle, no sign, no
+  #                   notarize, no upload).
+  #   - v* tag / workflow_dispatch -> the same checks, then the full release
+  #                   path: signed + notarized .dmg via tauri-action, then
+  #                   upload-artifact for the release job to pick up.
   # ---------------------------------------------------------------------------
   build-macos:
     name: Build macOS (.dmg)
@@ -225,10 +230,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup toolchain install
 
       - name: Add x86_64 Apple Darwin target
         # Only needed for the `--target universal-apple-darwin` release build.
@@ -241,13 +246,8 @@ jobs:
           # Cache cargo registry/git AND the per-crate target directory.
           workspaces: './src-tauri -> target'
 
-      # ----------------------------------------------------------------------
-      # SMOKE-ONLY: `cargo check` on main push / PR. No bundling.
-      # ----------------------------------------------------------------------
-      - name: Cargo check (smoke)
-        if: ${{ !(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') }}
-        working-directory: src-tauri
-        run: cargo check --locked
+      - name: Format, clippy, tests
+        run: scripts/check.sh native
 
       # ----------------------------------------------------------------------
       # Import the Developer ID certificate into a fresh keychain so codesign
@@ -295,7 +295,7 @@ jobs:
       # ----------------------------------------------------------------------
       - name: Build Tauri app
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         with:
           args: --target universal-apple-darwin
         env:
@@ -440,10 +440,11 @@ jobs:
   # update is macOS-only (see updater.rs).
   #
   # Two modes, gated by the trigger:
-  #   - main / PR  -> fast `cargo check` smoke test only (no release build,
-  #                   no zip staging, no upload).
-  #   - v* tag / workflow_dispatch -> full release path: `cargo build
-  #                   --release`, stage portable .exe + .zip, upload.
+  #   - main / PR  -> format, clippy and tests only (no release build, no zip
+  #                   staging, no upload).
+  #   - v* tag / workflow_dispatch -> the same checks, then the full release
+  #                   path: `cargo build --release`, stage portable .exe +
+  #                   .zip, upload.
   # ---------------------------------------------------------------------------
   build-windows:
     name: Build Windows (portable .exe + .zip)
@@ -453,24 +454,19 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup toolchain install
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
 
-      # ----------------------------------------------------------------------
-      # SMOKE-ONLY: `cargo check` on main push / PR. No release build, no
-      # bundle staging.
-      # ----------------------------------------------------------------------
-      - name: Cargo check (smoke)
-        if: ${{ !(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') }}
-        working-directory: src-tauri
-        run: cargo check --locked
+      - name: Format, clippy, tests
+        shell: bash
+        run: scripts/check.sh native
 
       # ----------------------------------------------------------------------
       # Build the binary directly with cargo. The Tauri runtime bits compile
@@ -480,7 +476,7 @@ jobs:
       - name: Cargo build (release)
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         working-directory: src-tauri
-        run: cargo build --release
+        run: cargo build --release --locked
 
       # ----------------------------------------------------------------------
       # Stage the artifacts. PowerShell because Windows runners default to it
@@ -587,7 +583,7 @@ jobs:
     steps:
       # No checkout needed -- we're not reading repo files, just artifacts.
       - name: Download all build artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           # `merge-multiple: true` flattens artifact-name subdirs so all
@@ -774,7 +770,7 @@ jobs:
 
       - name: Checkout homebrew-tap
         if: ${{ startsWith(github.ref, 'refs/tags/v') && !(contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha')) }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: leaker/homebrew-tap
           token: ${{ secrets.PACKAGE_MANAGER_BUMP_TOKEN }}
@@ -813,7 +809,7 @@ jobs:
 
       - name: Checkout scoop-bucket
         if: ${{ startsWith(github.ref, 'refs/tags/v') && !(contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha')) }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: leaker/scoop-bucket
           token: ${{ secrets.PACKAGE_MANAGER_BUMP_TOKEN }}
