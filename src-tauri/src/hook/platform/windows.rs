@@ -2,10 +2,9 @@
 //!
 //! # Design
 //!
-//! 1. `install_for_webview()` is called from the Tauri `setup` hook (lib.rs)
-//!    *after* the main `WebviewWindow` has been built programmatically. At
-//!    that point `app.get_webview_window("main")` resolves and we can drive
-//!    `with_webview` to reach the WebView2 controller.
+//! 1. `intercept_requests()` is called for every window (`crate::window`),
+//!    before it loads its first page. It needs a finished `WebviewWindow` to
+//!    reach the WebView2 controller.
 //!
 //! 2. We acquire `ICoreWebView2Controller` + `ICoreWebView2Environment` via
 //!    Tauri's `with_webview` bridge. The closure is dispatched onto the UI
@@ -68,9 +67,9 @@
 
 use std::sync::OnceLock;
 
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Manager, WebviewWindow};
 use tokio::runtime::Runtime as TokioRuntime;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use webview2_com::take_pwstr;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Deferral, ICoreWebView2Environment,
@@ -99,69 +98,38 @@ fn rt() -> &'static TokioRuntime {
     })
 }
 
-/// Install the global WebView2 interceptor. Idempotent (guarded by `INSTALLED`);
-/// subsequent calls are no-ops.
-///
-/// Called from [`super::install_for_webview`] after the main `WebviewWindow`
-/// has been built — we need the live `ICoreWebView2Controller` (reached via
-/// `with_webview`) to attach `add_WebResourceRequested`.
-///
-/// Returns `InstallError::Platform` only for setup-time failures the operator
-/// can act on (no main webview window, dispatcher rejected the closure). COM
-/// failures inside the closure are logged and surfaced through the closure's
-/// shared error slot.
-pub fn install_for_webview<R: Runtime>(app: &AppHandle<R>) -> Result<(), super::InstallError> {
-    static INSTALLED: OnceLock<()> = OnceLock::new();
-    if INSTALLED.get().is_some() {
-        return Ok(());
-    }
-
-    let window = app.get_webview_window("main").ok_or_else(|| {
-        super::InstallError::Platform("no `main` webview window available at install time".into())
-    })?;
-
-    // `with_webview` returns once the closure is dispatched. The closure runs
-    // on the UI thread; failures are smuggled out through this channel rather
-    // than the closure return type (which is `()`).
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), super::InstallError>>(1);
-    let app_handle_for_handler = app.clone();
-    window
-        .with_webview(move |pw| {
-            let result = unsafe { install_webview2_handler(&pw, app_handle_for_handler) };
-            let _ = tx.send(result);
-        })
-        .map_err(|e| super::InstallError::Platform(format!("with_webview dispatch failed: {e}")))?;
-
-    let install_result = rx
-        .recv()
-        .map_err(|e| super::InstallError::Platform(format!("with_webview channel closed: {e}")))?;
-    install_result?;
-
-    // Eagerly initialise the runtime so the very first intercepted request
-    // doesn't pay the build cost on the UI thread.
+/// Answer `window`'s requests from the cache where possible. A window without
+/// the handler still works, only uncached, so a failure is logged and no more.
+pub(crate) fn intercept_requests(window: &WebviewWindow) {
+    // Building the runtime here keeps the first request from paying for it.
     let _ = rt();
-
-    let _ = INSTALLED.set(());
-    tracing::info!(
-        target: "hook",
-        "[hook][win] WebView2 WebResourceRequested handler installed (https/http filtered)"
-    );
-    Ok(())
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
+    let dispatched = window.with_webview(move |webview| {
+        // SAFETY: Tauri runs the closure on the UI thread, with the window's
+        // live web view.
+        match unsafe { install_webview2_handler(&webview, app) } {
+            Ok(()) => debug!(target: "hook", "[hook][win] {label}: requests are intercepted"),
+            Err(e) => {
+                error!(target: "hook", "[hook][win] {label}: requests are NOT intercepted: {e}")
+            }
+        }
+    });
+    if let Err(e) = dispatched {
+        error!(target: "hook", "[hook][win] {}: requests are NOT intercepted: {e}", window.label());
+    }
 }
 
 /// Inner installer running on the UI thread. Acquires the ICoreWebView2 +
 /// environment from the `PlatformWebview` handle, registers the URL filters,
 /// and attaches the event handler. The `app` handle is captured by the handler
 /// for cross-thread main-thread dispatch.
-unsafe fn install_webview2_handler<R: Runtime>(
-    pw: &tauri::webview::PlatformWebview,
-    app: AppHandle<R>,
-) -> Result<(), super::InstallError> {
-    let controller = pw.controller();
-    let environment = pw.environment();
-    let core: ICoreWebView2 = controller
-        .CoreWebView2()
-        .map_err(|e| super::InstallError::Platform(format!("CoreWebView2() failed: {e}")))?;
+unsafe fn install_webview2_handler(
+    webview: &tauri::webview::PlatformWebview,
+    app: AppHandle,
+) -> windows::core::Result<()> {
+    let environment = webview.environment();
+    let core: ICoreWebView2 = webview.controller().CoreWebView2()?;
 
     register_filters(&core);
 
@@ -178,11 +146,6 @@ unsafe fn install_webview2_handler<R: Runtime>(
 
     let mut token: i64 = 0;
     core.add_WebResourceRequested(&handler, &mut token)
-        .map_err(|e| {
-            super::InstallError::Platform(format!("add_WebResourceRequested failed: {e}"))
-        })?;
-    debug!(target: "hook", "[hook][win] add_WebResourceRequested registered token={}", token);
-    Ok(())
 }
 
 /// Register URL prefix filters for http/https. Prefers the
@@ -217,10 +180,10 @@ unsafe fn register_filters(core: &ICoreWebView2) {
 /// Handle a single `WebResourceRequested` event. Runs on the UI thread; must
 /// not block on policy. Snapshots the request, takes a deferral, spawns onto
 /// the tokio runtime, then hops back to the UI thread to deliver the response.
-fn handle_request<R: Runtime>(
+fn handle_request(
     args: ICoreWebView2WebResourceRequestedEventArgs,
     environment: &ICoreWebView2Environment,
-    app: &AppHandle<R>,
+    app: &AppHandle,
 ) {
     let (url, method, header_map) = match unsafe { snapshot_request(&args) } {
         Ok(v) => v,

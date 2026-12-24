@@ -18,24 +18,19 @@
 //!      image swaps between the outlined symbol (DevTools currently closed)
 //!      and the filled symbol (DevTools currently open) so the icon doubles
 //!      as a state indicator. All three triggers (this button, F12, the
-//!      menubar entry) call [`update_devtools_button_image`] for the right
-//!      label after flipping state so the icon stays in sync regardless of
-//!      which one fired the toggle.
+//!      menubar entry) go through [`toggle_devtools`], which keeps the icon
+//!      in sync.
 //!
 //! # Per-window plumbing
 //!
-//! In multi-window builds (main window + `windows` config + Cmd+N) we need
-//! the DevTools toggle to act on the **clicked window**, not always on
-//! `"main"`. To avoid declaring a separate Objective-C class per window we
-//! give `ButtonHandler` a single `RefCell<String>` ivar holding the window
-//! label, and instantiate one handler per window at install time. The
-//! AppHandle is still shared (process-global) so we keep that in a thread
-//! local.
+//! The DevTools button acts on the window it sits in. To avoid declaring a
+//! separate Objective-C class per window we give `ButtonHandler` a single
+//! `RefCell<String>` ivar holding the window label, and instantiate one handler
+//! per window at install time. The AppHandle is still shared (process-global)
+//! so we keep that in a thread local.
 //!
 //! `DEVTOOLS_BUTTONS` is a `HashMap<String, Retained<NSButton>>` keyed by
-//! window label so [`update_devtools_button_image`] can look up the right
-//! button from any code path that knows the label (the menubar handler in
-//! `lib.rs` looks up the focused window's label and forwards to it).
+//! window label so [`toggle_devtools`] can find the right button.
 
 use std::cell::OnceCell;
 use std::cell::RefCell;
@@ -52,7 +47,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
 
 use crate::util::reveal_pouch_folder;
 
@@ -179,13 +174,7 @@ define_class!(
                     );
                     return;
                 };
-                let was_open = window.is_devtools_open();
-                if was_open {
-                    window.close_devtools();
-                } else {
-                    window.open_devtools();
-                }
-                update_devtools_button_image(&label, !was_open);
+                toggle_devtools(&window);
             });
         }
     }
@@ -247,7 +236,12 @@ thread_local! {
 /// `ns_window_ptr` MUST be a valid `NSWindow *` (autoreleased — we treat
 /// it as a borrow). Tauri's `WebviewWindow::ns_window()` is the only
 /// caller path we wire up.
-unsafe fn install_on_ns_window(ns_window_ptr: *mut c_void, mtm: MainThreadMarker, label: &str) {
+unsafe fn install_on_ns_window(
+    ns_window_ptr: *mut c_void,
+    mtm: MainThreadMarker,
+    label: &str,
+    loading: bool,
+) {
     if ns_window_ptr.is_null() {
         tracing::warn!(target: "hook", "[titlebar] ns_window pointer was null; skipping");
         return;
@@ -280,8 +274,11 @@ unsafe fn install_on_ns_window(ns_window_ptr: *mut c_void, mtm: MainThreadMarker
     );
     let content: Retained<NSView> = NSView::initWithFrame(NSView::alloc(mtm), content_frame);
 
-    // ---- Loading spinner (leftmost, hidden by default) ----
+    // ---- Loading spinner (leftmost) ----
     add_loading_spinner(&content, mtm, label);
+    // Started here because the first page-load event comes late: only once
+    // the server has answered.
+    set_loading(label, loading);
 
     // Buttons start to the right of the spinner slot, so even when the
     // spinner is hidden (`setDisplayedWhenStopped(false)`) their layout
@@ -467,24 +464,6 @@ fn add_loading_spinner(content: &NSView, mtm: MainThreadMarker, label: &str) {
     spinner.setDisplayedWhenStopped(false);
     content.addSubview(&spinner);
 
-    // Start animating immediately so the spinner is visible the moment the
-    // window appears — the cross-platform page-load `Started` event only
-    // fires once the WKWebView has received navigation first-byte, which
-    // can lag the window's first paint by hundreds of ms (webview process
-    // spin-up + DNS/TLS/server response). Subsequent `set_loading(true)`
-    // calls from the page-load listener are idempotent (`startAnimation:`
-    // is safe to call on an already-running indicator), and the matching
-    // `Finished` event stops + auto-hides the indicator via
-    // `setDisplayedWhenStopped(false)`.
-    //
-    // SAFETY: `startAnimation:` is marked `unsafe` in objc2-app-kit because
-    // it takes an `AnyObject` sender that the method dispatch could (in
-    // theory) treat unsoundly; passing `None` is the canonical "no sender"
-    // form documented by AppKit and is always safe.
-    unsafe {
-        spinner.startAnimation(None);
-    }
-
     SPINNERS.with(|cell| {
         cell.borrow_mut().insert(label.to_string(), spinner);
     });
@@ -516,14 +495,24 @@ pub fn set_loading(label: &str, loading: bool) {
     });
 }
 
-/// Swap the DevTools button's image for `label` to reflect `is_open`. Called
-/// from [`ButtonHandler::toggle_devtools`] right after the toggle so the icon
-/// follows the inspector's actual visibility, and from `lib.rs::on_menu_event`
-/// (passing the focused window's label) so the F12 / `View → Open DevTools`
-/// paths keep the icon in sync as well. Silent no-op when the button hasn't
-/// been installed (e.g. SF Symbol unavailable at boot, or `label` doesn't
-/// match any installed window) or when the requested symbol can't be resolved.
-pub fn update_devtools_button_image(label: &str, is_open: bool) {
+/// Open or close `window`'s inspector: for its titlebar button, F12 and the
+/// menu.
+pub fn toggle_devtools(window: &WebviewWindow) {
+    let open = !window.is_devtools_open();
+    if open {
+        window.open_devtools();
+    } else {
+        window.close_devtools();
+    }
+    update_devtools_button_image(window.label(), open);
+}
+
+/// Swap the DevTools button's image for `label` to reflect `is_open`, so that
+/// the icon follows the inspector whichever way it was toggled. Silent no-op
+/// when the button hasn't been installed (e.g. SF Symbol unavailable at boot,
+/// or `label` doesn't match any installed window) or when the requested symbol
+/// can't be resolved.
+fn update_devtools_button_image(label: &str, is_open: bool) {
     let symbol_name = if is_open {
         DEVTOOLS_SYMBOL_OPEN
     } else {
@@ -577,15 +566,13 @@ pub fn cleanup_window_accessory(label: &str) {
     tracing::debug!(target: "hook", "[titlebar] cleanup done label={}", label);
 }
 
-/// Public entry point used by `lib.rs::setup` and the New Window dialog.
+/// Add the buttons and the spinner to a new window; the spinner turns if the
+/// window is `loading` a page already.
 /// Resolves the NSWindow handle from the Tauri webview window, stashes the
 /// AppHandle for the reload / devtools button actions on first call, and
 /// forwards to [`install_on_ns_window`] with the window's label so the
 /// per-window DevTools toggle picks the right webview.
-pub fn install_titlebar_accessory(
-    app: &AppHandle,
-    window: &tauri::WebviewWindow,
-) -> tauri::Result<()> {
+pub fn install_titlebar_accessory(window: &WebviewWindow, loading: bool) -> tauri::Result<()> {
     tracing::debug!(
         target: "hook",
         "[titlebar] install start label={}",
@@ -599,14 +586,14 @@ pub fn install_titlebar_accessory(
     // every install after the first; we just ignore it because subsequent
     // installs are guaranteed to be passed the same AppHandle.
     APP_HANDLE.with(|cell| {
-        let _ = cell.set(app.clone());
+        let _ = cell.set(window.app_handle().clone());
     });
 
     let label = window.label().to_string();
     let ns_window = window.ns_window()?;
     // SAFETY: Tauri's contract on `ns_window()` returns a valid autoreleased
     // NSWindow pointer; we borrow it without taking ownership.
-    unsafe { install_on_ns_window(ns_window, mtm, &label) };
+    unsafe { install_on_ns_window(ns_window, mtm, &label, loading) };
 
     // Wire `WindowEvent::Destroyed` to drop the per-window retains we just
     // stashed in the thread-local maps. Without this, closing a non-final

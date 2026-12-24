@@ -1,31 +1,12 @@
 //! Pouch — library entry point.
 //!
-//! Wires up the v2 native interception path:
-//! - Loads `hook.conf.toml` (via [`config::load`]) into a [`config::Config`]
-//!   captured by `move` into the `setup` closure. There is no front-end and
-//!   no IPC, so the config never needs to live in Tauri's state map.
-//! - Calls [`hook::platform::install_global`] *before* building the webview.
-//!   Currently a no-op on every supported platform: macOS uses the MITM
-//!   proxy (started right after this call) and Windows attaches its WebView2
-//!   handler per-webview in `install_for_webview`. Kept as a slot for future
-//!   global-scope hooks. See `hook/platform/mod.rs`.
-//! - Builds the main `WebviewWindow` programmatically with
-//!   `WebviewUrl::External(<first startup_urls entry>)` so the webview
-//!   navigates straight to the upstream origin; no frontend trampoline page
-//!   exists. The all-frame initialization script carrying the URL-rule JS
-//!   dispatcher (see [`inject`]) runs on every document navigation, so
-//!   user-supplied `inject/*.js` rules can apply to the live target site and
-//!   matching iframe URLs without duplicating non-matching scripts.
-//!   We deliberately do NOT call `.title(...)` so the upstream `<title>` wins.
-//!   To actually propagate `document.title` -> window title we register
-//!   [`tauri::webview::WebviewWindowBuilder::on_document_title_changed`],
-//!   which Tauri v2 wires to the underlying wry/`WKWebView` title KVO on
-//!   macOS and `DocumentTitleChanged` on WebView2; the closure simply calls
-//!   `window.set_title(&title)`. No JS injection or IPC is required for
-//!   this — see <https://docs.rs/tauri/2.9.5/tauri/webview/struct.WebviewWindowBuilder.html#method.on_document_title_changed>.
-//! - Calls [`hook::platform::install_for_webview`] *after* the webview is
-//!   built so the Windows WebView2 `WebResourceRequested` handler can attach
-//!   to the live controller (macOS `install_for_webview` is a no-op).
+//! [`run`] sets everything up in this order: user data, `hook.conf.toml`, the
+//! proxy and its certificate (macOS), the `inject/` rules, and then one window
+//! per startup address (see [`window`]). There is no front-end of our own:
+//! every window goes straight to a website.
+//!
+//! Requests are intercepted by the proxy on macOS (`mitm`) and by a WebView2
+//! handler on Windows ([`hook::platform`]).
 
 pub mod bootstrap;
 pub mod cache_store;
@@ -44,6 +25,7 @@ pub mod updater;
 pub mod util;
 #[cfg(target_os = "macos")]
 mod webkit;
+mod window;
 
 #[cfg(target_os = "macos")]
 use tauri::menu::{
@@ -51,14 +33,11 @@ use tauri::menu::{
 };
 #[cfg(target_os = "macos")]
 use tauri::AppHandle;
-use tauri::{
-    webview::PageLoadEvent, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
-};
+use tauri::{Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::config::{WindowDimensions, WindowDimensionsMode};
 use crate::storage::WindowState;
 use crate::util::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
 use tracing_subscriber::{fmt::time::LocalTime, EnvFilter};
@@ -86,19 +65,6 @@ const MENU_ID_OPEN_DEVTOOLS: &str = "pouch.open_devtools";
 /// Windows is intentional, see the `setup` builder comments below.
 #[cfg(target_os = "macos")]
 const MENU_ID_CHECK_FOR_UPDATES: &str = "pouch.check_for_updates";
-
-/// Placeholder title shown while a navigation is in flight. Set
-/// immediately after `build()` (see main + extra window paths) and
-/// re-asserted on `PageLoadEvent::Started`. The `Finished` arm of
-/// [`page_load_handler`] uses this exact string as the marker for
-/// "the page never set its own `<title>`": if the current window title
-/// still starts with this prefix when `Finished` fires, the page didn't
-/// produce a real title and we fall back to the host string; otherwise
-/// the `on_document_title_changed` listener already swapped in the real
-/// `<title>` and we leave it alone. Centralised as a constant so
-/// dialog.rs / lib.rs (initial set) and the Started/Finished arms here
-/// can never drift apart and silently break the marker check.
-pub(crate) const LOADING_TITLE: &str = "\u{23f3} Loading...";
 
 /// Menu item id for the macOS-only "File → New Window" entry (Cmd+N). Pops
 /// up a native `NSAlert` text-input prompt asking for a URL and, on OK,
@@ -287,33 +253,12 @@ pub fn run() {
         })
         .on_menu_event(|app, event| {
             if event.id() == MENU_ID_OPEN_DEVTOOLS {
-                // Toggle (open / close) so F12 / menu match the
-                // titlebar button's behaviour. `is_devtools_open` and
-                // `close_devtools` require the `devtools` Cargo feature
-                // (or `debug_assertions`) on `tauri`; pouch enables
-                // `devtools` unconditionally — see Cargo.toml.
-                //
-                // Multi-window: target the **focused window** so F12 acts
-                // on whichever window the user is looking at. Falls back
-                // to `"main"` if no window is focused (rare — e.g.
-                // accelerator fired while focus is in another app's
-                // window which somehow got the keystroke). We can't use
-                // `Manager::get_focused_window` directly because that's
-                // gated on Tauri's `unstable` feature; iterating
-                // `webview_windows()` and matching `is_focused()` is the
-                // stable equivalent (cheap — typically a small map).
-                let target = focused_webview_window(app).or_else(|| app.get_webview_window("main"));
-                if let Some(webview) = target {
-                    let was_open = webview.is_devtools_open();
-                    if was_open {
-                        webview.close_devtools();
-                    } else {
-                        webview.open_devtools();
-                    }
-                    // Mirror the new state on the titlebar accessory
-                    // button so the icon stays in sync regardless of
-                    // which trigger (button / F12 / menu) flipped it.
-                    titlebar::update_devtools_button_image(webview.label(), !was_open);
+                // Another app may have the focus while the menu is used, so
+                // any window will do if none has it.
+                let windows = app.webview_windows();
+                let focused = windows.values().find(|w| w.is_focused().unwrap_or(false));
+                if let Some(window) = focused.or_else(|| windows.values().next()) {
+                    titlebar::toggle_devtools(window);
                 }
             }
             if event.id() == MENU_ID_REVEAL_FOLDER {
@@ -381,27 +326,14 @@ pub fn run() {
                 cache_store::cache_root().display()
             );
 
-            // Cache the resolved window dimensions so the Cmd+N "New Window"
-            // handler — which only has `&AppHandle`, not the original
-            // `Config` — applies the same default / maximized / fullscreen /
-            // fixed-size mode to runtime-spawned extra windows that the main
-            // window and the startup_urls array use. See
-            // `dialog::cache_window_dimensions` for the storage rationale.
-            dialog::cache_window_dimensions(cfg.window_dimensions);
-
-            // 1b. Pre-webview platform setup. No-op today on every supported
-            //    platform (see hook/platform/mod.rs); kept as a slot for
-            //    future global-scope hooks.
-            hook::platform::install_global()?;
-
-            // 1c. MITM proxy (macOS only). Started before any webview is
+            // 1b. MITM proxy (macOS only). Started before any webview is
             //    built so `proxy_port()` is available when we apply the
             //    proxy to the WebviewWindowBuilder below. The proxy now
             //    handles every macOS network interception responsibility
             //    (cache_store / ignore_filter / cookie / POST body / wss);
             //    the legacy NSURLProtocol path has been removed.
             //
-            // 1d. CA-trust gate (macOS only). After `start()` has
+            // 1c. CA-trust gate (macOS only). After `start()` has
             //    materialised the CA on disk, prompt the user via NSAlert
             //    if it isn't yet trusted by the login keychain and shell out
             //    to `security add-trusted-cert` on consent. On user-decline
@@ -429,31 +361,17 @@ pub fn run() {
             let dispatcher = inject::build_dispatcher_js(&rules);
             tracing::info!(
                 target: "hook",
-                "[main-window] inject rules = {} (dispatcher {} attached)",
+                "[startup] inject rules = {} (dispatcher {} attached)",
                 rules.len(),
                 if dispatcher.is_some() { "WILL be" } else { "will NOT be" },
             );
+            app.manage(window::Settings::new(cfg.window_dimensions, dispatcher));
 
-            // Stash the dispatcher in Tauri state so every window-creation
-            // path — startup tail, Cmd+N, and the `on_new_window` callback
-            // that handles `window.open` / `<a target=_blank>` /
-            // `<form target=_blank>` — sees the same source without threading
-            // it through signatures. See `dialog::DispatcherState` doc for
-            // the rationale.
-            app.manage(dialog::DispatcherState(dispatcher.clone()));
-
-            // 3. Build the main webview + any extra startup windows from
-            //    `cfg.startup_urls`. The first valid entry becomes the main
-            //    window (label "main" — hard-wired because the Windows hook
-            //    installation `hook::platform::windows::install_for_webview`
-            //    looks the main webview up by that label); subsequent valid
-            //    entries become extra windows with auto-allocated labels.
+            // 3. Open a window for every address in `cfg.startup_urls`.
             //
             //    Empty resolved list → prompt the user via NSAlert for a
-            //    single URL. Cancel exits the process; otherwise the typed
-            //    URL becomes the main window. Non-macOS builds fall back to
-            //    the historical default URL because `dialog::prompt_initial_url`
-            //    is macOS-only.
+            //    single URL. Cancel exits the process. Windows has no prompt
+            //    (`dialog::prompt_initial_url` is macOS-only) and exits too.
             if cfg.startup_urls.is_empty() {
                 let entered = {
                     #[cfg(target_os = "macos")]
@@ -481,7 +399,7 @@ pub fn run() {
                 let url: url::Url = trimmed.parse().map_err(|e| {
                     tracing::error!(
                         target: "hook",
-                        "[main-window] entered URL {:?} did not parse: {}",
+                        "[startup] entered URL {:?} did not parse: {}",
                         trimmed, e
                     );
                     tauri::Error::InvalidUrl(e)
@@ -489,17 +407,12 @@ pub fn run() {
                 if url.scheme() != "http" && url.scheme() != "https" {
                     tracing::error!(
                         target: "hook",
-                        "[main-window] entered URL is not http(s); exiting: {}",
+                        "[startup] entered URL is not http(s); exiting: {}",
                         url
                     );
                     std::process::exit(0);
                 }
-                create_main_window_with_url(
-                    app,
-                    url,
-                    cfg.window_dimensions,
-                    dispatcher.as_deref(),
-                )?;
+                window::open(app.handle(), url)?;
             } else {
                 for (i, url_str) in cfg.startup_urls.iter().enumerate() {
                     // We pre-validated http(s) prefix at config load time,
@@ -517,34 +430,16 @@ pub fn run() {
                             continue;
                         }
                     };
-                    if i == 0 {
-                        create_main_window_with_url(
-                            app,
-                            url,
-                            cfg.window_dimensions,
-                            dispatcher.as_deref(),
-                        )?;
-                    } else {
-                        let label = dialog::next_window_label();
-                        if let Err(e) = dialog::open_extra_window(
-                            app.handle(),
-                            &label,
-                            url,
-                            cfg.window_dimensions,
-                        ) {
-                            tracing::warn!(
-                                target: "hook",
-                                "[startup] failed to create extra window {label}: {e}"
-                            );
-                        }
+                    if let Err(e) = window::open(app.handle(), url) {
+                        tracing::error!(target: "hook", "[startup] no window: {e}");
                     }
                 }
 
                 // Defensive: if every entry failed parsing above, we never
-                // built a "main" window. Fall through to the prompt path so
-                // the user can rescue the launch instead of staring at a
-                // dockless background process.
-                if app.get_webview_window("main").is_none() {
+                // built a window. Fall through to the prompt path so the user
+                // can rescue the launch instead of staring at a dockless
+                // background process.
+                if app.webview_windows().is_empty() {
                     tracing::warn!(
                         target: "hook",
                         "[startup] startup_urls had entries but none parsed; prompting user"
@@ -570,7 +465,7 @@ pub fn run() {
                     let url: url::Url = trimmed.parse().map_err(|e| {
                         tracing::error!(
                             target: "hook",
-                            "[main-window] entered URL {:?} did not parse: {}",
+                            "[startup] entered URL {:?} did not parse: {}",
                             trimmed, e
                         );
                         tauri::Error::InvalidUrl(e)
@@ -578,33 +473,16 @@ pub fn run() {
                     if url.scheme() != "http" && url.scheme() != "https" {
                         tracing::error!(
                             target: "hook",
-                            "[main-window] entered URL is not http(s); exiting: {}",
+                            "[startup] entered URL is not http(s); exiting: {}",
                             url
                         );
                         std::process::exit(0);
                     }
-                    create_main_window_with_url(
-                        app,
-                        url,
-                        cfg.window_dimensions,
-                        dispatcher.as_deref(),
-                    )?;
+                    window::open(app.handle(), url)?;
                 }
             }
 
-            // 4. Post-webview platform setup (Windows WebView2
-            //    WebResourceRequested handler; no-op on macOS). Runs once
-            //    after the main window exists regardless of which startup
-            //    branch above produced it.
-            if let Err(e) = hook::platform::install_for_webview(app.handle()) {
-                tracing::error!(
-                    target: "hook",
-                    "[startup] install_for_webview failed: {}",
-                    e
-                );
-            }
-
-            // 5. Silent update check ~5s after startup, then every 24h
+            // 4. Silent update check ~5s after startup, then every 24h
             //    while the app is running. The initial 5-second sleep
             //    keeps the first check well clear of first-window paint
             //    and the macOS MITM warm-up; the 24h tick after that
@@ -667,192 +545,6 @@ pub fn run() {
     }
 }
 
-/// Build the `"main"`-labelled `WebviewWindow` that anchors a Pouch launch.
-/// Shared by every startup path that has to produce a main window — the
-/// regular `cfg.startup_urls[0]` case, the empty-config NSAlert prompt
-/// fallback, and the every-entry-failed defensive prompt — so the builder
-/// chain (devtools / title-sync / page-load / window-mode / dispatcher
-/// init-script) and the post-build wiring (initial set_title +
-/// macOS titlebar accessory) live in exactly one place.
-///
-/// The label is hard-wired to `"main"` because Windows hook installation
-/// (`hook::platform::windows::install_for_webview`) looks the main webview
-/// up by that label — extra windows go through
-/// [`dialog::open_extra_window`] instead, which assigns labels via
-/// [`dialog::next_window_label`].
-///
-/// `dispatcher` is the optional `inject/*.js` rule dispatcher built by
-/// [`inject::build_dispatcher_js`]; passed by reference so the same string
-/// can be applied to multiple windows without cloning.
-fn create_main_window_with_url(
-    app: &tauri::App,
-    url: url::Url,
-    window_dimensions: WindowDimensions,
-    dispatcher: Option<&str>,
-) -> tauri::Result<WebviewWindow> {
-    let url_for_log = url.to_string();
-    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
-        // Set the loading title at builder time so the NSWindow / HWND
-        // is born with `⏳ Loading...` as its initial title — this
-        // closes the visual gap between window creation and the first
-        // post-build `set_title` call, where the user could otherwise
-        // glimpse the default Tauri / label-derived title for a frame.
-        // Builder-time `.title(...)` forwards to wry, which calls
-        // `NSWindow.setTitle:` / `SetWindowTextW` before the window is
-        // ordered front. The post-build `set_title` below is kept as a
-        // redundant fallback in case `.title` silently no-ops on some
-        // platform.
-        .title(LOADING_TITLE)
-        .resizable(true)
-        // Enable the Web Inspector for both debug and release builds —
-        // pouch is a hook-debugging tool, not a shrink-wrapped end-user
-        // product. Pairs with the `tauri = { features = ["devtools"] }`
-        // flag in Cargo.toml so the underlying `open_devtools` symbol
-        // is compiled in for release as well.
-        .devtools(true)
-        // Tauri's own drag-drop handler is on by default and claims every
-        // drag, so pages never see `dragenter` / `drop` and file inputs
-        // ignore dropped files. Pouch doesn't use its events.
-        .disable_drag_drop_handler()
-        // Native bridge from WKWebView/WebView2's title KVO to the
-        // Tauri window title. Fires on initial load AND on every
-        // SPA-style `document.title = ...` mutation, so we don't need
-        // a JS MutationObserver / IPC trampoline.
-        .on_document_title_changed(|window, title| {
-            if title.trim().is_empty() {
-                return;
-            }
-            if let Err(e) = window.set_title(&title) {
-                tracing::warn!(
-                    target: "hook",
-                    "[title-sync] set_title({:?}) failed: {}",
-                    title,
-                    e
-                );
-            }
-        })
-        .on_page_load(page_load_handler());
-
-    // Apply the user-configured window dimensions. We always set
-    // `fullscreen` and `maximized` explicitly (defaulting to false)
-    // so mode switches in `hook.conf.toml` are deterministic
-    // across launches — never depending on a previous build's
-    // leftover state.
-    //
-    // Builder-time `.maximized(true)` is the cross-platform idiom
-    // for "fill the work area" (excludes macOS menubar/dock and
-    // Windows taskbar) — wry forwards it to NSWindow.zoom: /
-    // ShowWindow(SW_MAXIMIZE) which both honour the OS work area
-    // natively. See
-    // <https://docs.rs/tauri/2.9.5/tauri/webview/struct.WebviewWindowBuilder.html#method.maximized>.
-    //
-    // We also chain `.inner_size(...)` on every branch (using
-    // DEFAULT_WINDOW_{WIDTH,HEIGHT} when the user didn't pin an
-    // explicit size) so the un-maximize / un-fullscreen gesture
-    // restores the window to a sensible 1280x960 instead of wry's
-    // 800x600 platform default.
-    builder = match window_dimensions {
-        WindowDimensions::Mode(WindowDimensionsMode::Default) => builder
-            .fullscreen(false)
-            .maximized(false)
-            .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
-        WindowDimensions::Mode(WindowDimensionsMode::Inherit) => apply_inherit_mode(builder),
-        WindowDimensions::Mode(WindowDimensionsMode::Maximized) => builder
-            .fullscreen(false)
-            .maximized(true)
-            .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
-        WindowDimensions::Mode(WindowDimensionsMode::Fullscreen) => builder
-            .fullscreen(true)
-            .maximized(false)
-            .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
-        WindowDimensions::Size { width, height } if width > 0 && height > 0 => builder
-            .fullscreen(false)
-            .maximized(false)
-            .inner_size(f64::from(width), f64::from(height)),
-        WindowDimensions::Size { width, height } => {
-            tracing::warn!(
-                target: "hook",
-                "[main-window] window size {{ width: {}, height: {} }} has a zero dimension; falling back to default (maximized)",
-                width,
-                height
-            );
-            builder
-                .fullscreen(false)
-                .maximized(true)
-                .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
-        }
-    };
-
-    // Route the WKWebView's network stack through our local MITM proxy
-    // on macOS. The proxy is started during `setup` (see the
-    // `mitm::start()` call earlier in this file) and binds before any
-    // webview is created, so `proxy_port()` is guaranteed to be `Some`
-    // here. Windows webviews use WebView2's `WebResourceRequested` API
-    // natively and never go through this path — see
-    // `hook/platform/windows.rs`.
-    #[cfg(target_os = "macos")]
-    {
-        builder = mitm::apply_proxy_to_builder(builder);
-    }
-
-    if let Some(js) = dispatcher {
-        builder = builder.initialization_script_for_all_frames(js);
-    }
-
-    // Hook every webview-initiated new-window request — `window.open(url)`,
-    // `<a target="_blank">`, and `<form target="_blank">` submissions — so
-    // each becomes a full Pouch window (proxy + data store + inject) by
-    // recursing through `dialog::open_extra_window`. See
-    // `dialog::spawn_pouch_window_for_request` for the contract, including
-    // the GET-vs-POST form behaviour notes.
-    let app_for_cb = app.handle().clone();
-    builder = builder.on_new_window(move |url, _features| {
-        dialog::spawn_pouch_window_for_request(&app_for_cb, url)
-    });
-
-    let main_window = builder.build()?;
-    tracing::debug!(
-        target: "hook",
-        "[window] created label=main url={}",
-        url_for_log
-    );
-    // Set the loading title prefix immediately on window creation so
-    // the user sees feedback the moment the window appears — see the
-    // builder-time `.title(...)` comment above for the reasoning.
-    if let Err(e) = main_window.set_title(LOADING_TITLE) {
-        tracing::warn!(
-            target: "hook",
-            "[startup] main window initial set_title(loading) failed: {e}"
-        );
-    }
-
-    // macOS-only: drop three SF Symbol buttons into the right side of the
-    // titlebar — Reveal Folder / Reload / Open DevTools. Failures here are
-    // non-fatal (we still have the menubar entries).
-    #[cfg(target_os = "macos")]
-    if let Some(window) = app.get_webview_window("main") {
-        if let Err(e) = titlebar::install_titlebar_accessory(app.handle(), &window) {
-            tracing::warn!(
-                target: "hook",
-                "[startup] titlebar accessory install failed: {}",
-                e
-            );
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Err(e) = webkit::complete(&main_window) {
-        tracing::warn!(target: "hook", "[startup] completing the web view failed: {e}");
-    }
-
-    // Cross-platform: attach the resize/move debounced state-saver so any
-    // window-shape change ends up persisted in `storage.db` for the next
-    // session's `window_dimensions: "inherit"` restore.
-    install_window_state_listener(&main_window);
-
-    Ok(main_window)
-}
-
 /// Apply `WindowDimensions::Mode(Inherit)` to a `WebviewWindowBuilder`:
 /// load the persisted [`storage::WindowState`] from `storage.db` and
 /// re-apply its position / size / maximised / fullscreen mode. Falls back to
@@ -861,13 +553,9 @@ fn create_main_window_with_url(
 /// path taken when `storage.db` is corrupt or unreadable (see
 /// [`storage::load_window_state`] failure-mode contract).
 ///
-/// Shared by the main-window builder in `create_main_window_with_url` and
-/// the extra-window builder in [`crate::dialog::open_extra_window`] so both
-/// resolve `Inherit` identically — every startup window opens at the same
-/// last-session geometry. (Multi-window users with `Inherit` therefore see
-/// every window stack at the same recorded position; this matches how the
-/// other modes — Default / Maximized / Fullscreen / Size — also apply
-/// uniformly to every startup window.)
+/// (Multi-window users with `Inherit` see every window stack at the same
+/// recorded position; this matches how the other modes — Default / Maximized /
+/// Fullscreen / Size — also apply uniformly to every window.)
 pub(crate) fn apply_inherit_mode<R: tauri::Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'_, R, M>,
 ) -> WebviewWindowBuilder<'_, R, M> {
@@ -1031,94 +719,6 @@ pub fn reload_from_config(app: &AppHandle) {
         "[reload] restarting application to apply new config"
     );
     app.restart();
-}
-
-/// Stable equivalent of `Manager::get_focused_window` (which lives behind
-/// the `unstable` Cargo feature). Iterates the small `webview_windows()`
-/// map and returns the first window whose `is_focused()` is `Ok(true)`.
-/// Returns `None` if no window is focused (e.g. focus is in another app)
-/// or if every `is_focused()` call errored.
-///
-/// macOS-only because today its only caller is the F12 / Open DevTools
-/// menu handler in the macOS-only `.on_menu_event(...)` block.
-#[cfg(target_os = "macos")]
-fn focused_webview_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
-    app.webview_windows()
-        .into_values()
-        .find(|w| w.is_focused().unwrap_or(false))
-}
-
-/// Page-load callback factory shared by the main window builder and the
-/// extra-window helper in [`crate::dialog::open_extra_window`]. Wires the
-/// "loading" UI on both axes:
-///
-/// - **Window title**: prefixes with `⏳ Loading...` on `PageLoadEvent::Started`
-///   so users immediately see the navigation is in flight, even before the
-///   first paint. On `PageLoadEvent::Finished` we set a sensible host-derived
-///   fallback so the prefix doesn't linger if the upstream page never sets
-///   a `<title>`; if the page does set one, the existing
-///   [`tauri::webview::WebviewWindowBuilder::on_document_title_changed`]
-///   listener naturally overrides this fallback.
-/// - **macOS titlebar spinner**: starts / stops a small `NSProgressIndicator`
-///   alongside the existing reveal / reload / devtools buttons via
-///   [`crate::titlebar::set_loading`]. cfg-gated to macOS — non-macOS builds
-///   only get the title prefix.
-///
-/// `on_page_load` is a `WebviewWindowBuilder` method (i.e. registered at
-/// build time, not after `.build()`), so the helper returns a closure that
-/// the caller plugs into the builder chain.
-pub(crate) fn page_load_handler(
-) -> impl Fn(WebviewWindow, tauri::webview::PageLoadPayload<'_>) + Send + Sync + 'static {
-    |window, payload| {
-        match payload.event() {
-            PageLoadEvent::Started => {
-                if let Err(e) = window.set_title(LOADING_TITLE) {
-                    tracing::warn!(
-                        target: "hook",
-                        "[page-load] set_title(loading) failed: {e}"
-                    );
-                }
-                #[cfg(target_os = "macos")]
-                titlebar::set_loading(window.label(), true);
-            }
-            PageLoadEvent::Finished => {
-                #[cfg(target_os = "macos")]
-                titlebar::set_loading(window.label(), false);
-                // Host-derived fallback only when the page never produced
-                // its own `<title>`. The `on_document_title_changed`
-                // listener fires during HTML head parsing (well before
-                // `Finished`, which is `didFinishNavigation` /
-                // WebView2 `NavigationCompleted` — i.e. after every
-                // synchronously-loaded subresource), so by the time we
-                // get here the window title has *already* been swapped
-                // to the real `<title>` for any normal site. Detecting
-                // that via the LOADING_TITLE marker — rather than
-                // unconditionally overwriting — preserves the real
-                // title; previously this arm clobbered every page's
-                // `<title>` back to the bare host (e.g. "github.com")
-                // because `Finished` ran last and won.
-                let still_loading = window
-                    .title()
-                    .map(|t| t.starts_with(LOADING_TITLE))
-                    .unwrap_or(false);
-                if !still_loading {
-                    return;
-                }
-                let fallback = payload
-                    .url()
-                    .host_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| "Pouch".to_string());
-                if let Err(e) = window.set_title(&fallback) {
-                    tracing::warn!(
-                        target: "hook",
-                        "[page-load] set_title(fallback {:?}) failed: {e}",
-                        fallback
-                    );
-                }
-            }
-        }
-    }
 }
 
 /// Initialise the global tracing subscriber.
