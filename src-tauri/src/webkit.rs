@@ -6,7 +6,9 @@
 //!
 //! - **Page dialogs.** wry's UI delegate has none, so `alert()` shows nothing,
 //!   `confirm()` is always false and `prompt()` always null.
-//! - **`window.close()`.** The same delegate ignores it.
+//! - **`window.close()` and `window.focus()`.** The same delegate ignores them.
+//!   A link that reuses a window, with `target="name"`, needs the second one,
+//!   or the page changes somewhere behind the window it was clicked in.
 //! - **Drag and drop.** Every window is built with
 //!   `disable_drag_drop_handler()`, so pages receive the HTML5 drag events.
 //!   wry's `WKWebView` subclass still overrides `draggingUpdated:` and answers
@@ -39,14 +41,14 @@ pub(crate) fn complete(window: &WebviewWindow) -> tauri::Result<()> {
             // SAFETY: `inner()` is this window's live WKWebView, and Tauri
             // runs the closure on the main thread.
             let view = unsafe { &*webview.inner().cast::<WKWebView>() };
-            add_dialogs_and_close(view);
+            complete_ui_delegate(view);
             use_webkit_drag_handling(view);
         });
     })
 }
 
 /// Give wry's UI delegate the methods it lacks.
-fn add_dialogs_and_close(view: &WKWebView) {
+fn complete_ui_delegate(view: &WKWebView) {
     // SAFETY: read and set back on the main thread.
     let Some(delegate) = (unsafe { view.UIDelegate() }) else {
         return;
@@ -80,6 +82,8 @@ fn add_dialogs_and_close(view: &WKWebView) {
             did_close as *const (),
             c"v@:@",
         );
+        // Not in the public protocol; WebKit has no other way to ask for this.
+        add_method(class, sel!(_focusWebView:), focus as *const (), c"v@:@");
         // WebKit asks a delegate what it implements only when it is set.
         view.setUIDelegate(Some(&delegate));
     }
@@ -155,6 +159,14 @@ extern "C-unwind" fn run_prompt(
 extern "C-unwind" fn did_close(_: &AnyObject, _: Sel, view: &WKWebView) {
     if let Some(window) = view.window() {
         window.performClose(None);
+    }
+}
+
+/// A page wants a window it opened in front. WebKit asks only when that page
+/// may do so.
+extern "C-unwind" fn focus(_: &AnyObject, _: Sel, view: &WKWebView) {
+    if let Some(window) = view.window() {
+        window.makeKeyAndOrderFront(None);
     }
 }
 
