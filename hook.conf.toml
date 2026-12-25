@@ -8,12 +8,11 @@
 # Resolved location depends on the build:
 #   - dev tree (`cargo dev`):        <repo>/hook.conf.toml
 #   - macOS release (Pouch.app):     ~/Library/Application Support/Pouch/hook.conf.toml
-#                                    (seeded on first launch from the .app
-#                                     bundle's Contents/Resources/sample/)
 #   - Windows release:               %APPDATA%\Pouch\hook.conf.toml
-#                                    (typically C:\Users\<you>\AppData\Roaming\Pouch\;
-#                                     v2.0.x portable installs are migrated
-#                                     automatically on first launch of v2.1.0+)
+#                                    (typically C:\Users\<you>\AppData\Roaming\Pouch\)
+#
+# A release writes this file when it starts for the first time, and never
+# changes it afterwards. To get a new copy, delete it and start Pouch again.
 #
 # Reload: edits take effect on the next launch. The titlebar Reload button
 # (Cmd+R) re-reads this file by restarting the application.

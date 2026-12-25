@@ -18,11 +18,6 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": {
-      "../hook.conf.toml": "sample/hook.conf.toml",
-      "../inject/global.js": "sample/inject/global.js",
-      "../inject/www.leelib.com/leelib.js": "sample/inject/www.leelib.com/leelib.js"
-    },
     "macOS": {
       "minimumSystemVersion": "14.0"
     },

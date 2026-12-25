@@ -1,190 +1,191 @@
-//! One-shot migrations for Pouch's user-data layout.
-//!
-//! v2.1.0 promoted Windows from a portable (exe-sibling) data root to the
-//! standard Roaming AppData location (`%APPDATA%\Pouch\`), matching how
-//! macOS uses `~/Library/Application Support/Pouch/`. This module copies
-//! an existing v2.0.x layout into the new home on the first v2.1.0 launch
-//! so users do not lose their config / inject scripts / cached overrides.
-//!
-//! Design rules:
-//! - **Idempotent**: a marker file (`.migrated-from-portable`) at the new
-//!   root short-circuits every subsequent launch.
-//! - **Non-destructive**: never overwrites a file that already exists at
-//!   the destination (the user may have already populated the new root by
-//!   hand or via a prior partial migration).
-//! - **Best-effort**: all failures are logged at WARN and never abort
-//!   startup — pouch can still boot with empty or default data; the
-//!   resolver chain in `util::user_data_path` already handles that.
-//!
-//! On macOS the data path didn't change between v2.0.x and v2.1.0, so the
-//! module exposes a no-op shim for non-Windows targets and the call site
-//! in `lib.rs::setup` can dispatch unconditionally.
+//! Up to version 2.0.1, Pouch for Windows kept its files next to `pouch.exe`.
+//! Now they are in `%APPDATA%\Pouch`. The first start after the upgrade copies
+//! them there; the old ones stay where they are.
 
-#[cfg(target_os = "windows")]
-pub fn migrate_legacy_windows_data() {
-    use std::fs;
-    use tracing::{info, warn};
+use std::fs;
+use std::io;
+use std::path::Path;
 
-    let Some(new_root) = crate::util::windows_appdata_dir() else {
-        warn!(
-            target: "hook",
-            "[migrate] %APPDATA% not set; skipping portable->AppData migration"
-        );
+use tracing::warn;
+
+use crate::bootstrap;
+
+/// An empty file that says the old files have been copied.
+const MARKER: &str = ".migrated-from-portable";
+
+/// Copy the files of an old version that lie next to `pouch.exe`.
+#[cfg(windows)]
+pub(crate) fn migrate_legacy_windows_data() {
+    use crate::util;
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let old = util::windows_legacy_portable_dir();
+    let new = util::windows_appdata_dir();
+    let (Some(old), Some(new)) = (old, new) else {
         return;
     };
-    let Some(old_root) = crate::util::windows_legacy_portable_dir() else {
-        // current_exe() failed — extremely unusual; nothing we can migrate.
-        return;
-    };
-
-    // Belt-and-braces: never copy a directory onto itself. The two helpers
-    // resolve to fundamentally different roots (%APPDATA% vs the exe's
-    // parent), so this only triggers in pathological reinstall layouts.
-    if old_root == new_root {
-        return;
-    }
-
-    let marker = new_root.join(".migrated-from-portable");
-    if marker.exists() {
-        return;
-    }
-
-    // Probe the legacy root for anything worth migrating. If all three
-    // slots are absent we are looking at a fresh v2.1.0 install — write
-    // nothing (not even the marker; bootstrap will seed defaults).
-    let has_legacy_config = old_root.join("hook.conf.toml").is_file();
-    let has_legacy_inject = old_root.join("inject").is_dir();
-    let has_legacy_overrides = old_root.join("overrides").is_dir();
-    if !has_legacy_config && !has_legacy_inject && !has_legacy_overrides {
-        return;
-    }
-
-    info!(
-        target: "hook",
-        "[migrate] migrating Windows portable layout: {} -> {}",
-        old_root.display(),
-        new_root.display()
-    );
-
-    if let Err(e) = fs::create_dir_all(&new_root) {
-        warn!(
+    match migrate(&old, &new) {
+        Ok(false) => {}
+        Ok(true) => tracing::info!(
             target: "hook",
-            "[migrate] mkdir {} failed: {}; skipping",
-            new_root.display(),
-            e
-        );
-        return;
-    }
-
-    // 1. hook.conf.toml — copy only when the destination slot is empty,
-    //    so a user who already saved a v2.1.0 config keeps it.
-    if has_legacy_config {
-        let from = old_root.join("hook.conf.toml");
-        let to = new_root.join("hook.conf.toml");
-        if to.exists() {
-            info!(
-                target: "hook",
-                "[migrate] {} already exists; keeping new copy",
-                to.display()
-            );
-        } else {
-            match fs::copy(&from, &to) {
-                Ok(_) => info!(target: "hook", "[migrate] copied hook.conf.toml"),
-                Err(e) => warn!(
-                    target: "hook",
-                    "[migrate] copy hook.conf.toml failed: {}",
-                    e
-                ),
-            }
-        }
-    }
-
-    // 2. inject/ — recursive copy. The helper never overwrites individual
-    //    files that already exist at the destination.
-    if has_legacy_inject {
-        let from = old_root.join("inject");
-        let to = new_root.join("inject");
-        copy_dir_recursive(&from, &to);
-    }
-
-    // 3. overrides/ — same shape as inject/. May be sizeable (it is the
-    //    cached HTTP body store) but the copy stays best-effort.
-    if has_legacy_overrides {
-        let from = old_root.join("overrides");
-        let to = new_root.join("overrides");
-        copy_dir_recursive(&from, &to);
-    }
-
-    // Marker file: written last so a crash mid-copy lets the next launch
-    // resume. We accept a small risk of duplicated copy work in that case
-    // — the non-overwrite semantics above keep it safe.
-    if let Err(e) = fs::write(&marker, b"v2.1.0 migration done\n") {
-        warn!(
+            "[migrate] copied the files of an old version from {} to {}",
+            old.display(),
+            new.display()
+        ),
+        Err(e) => warn!(
             target: "hook",
-            "[migrate] write marker {} failed: {}; migration may rerun next launch",
-            marker.display(),
-            e
-        );
+            "[migrate] not everything in {} could be copied, the next start tries again: {e}",
+            old.display()
+        ),
     }
 }
 
-#[cfg(target_os = "windows")]
-fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) {
-    use std::fs;
-    use tracing::{info, warn};
-
-    if let Err(e) = fs::create_dir_all(to) {
-        warn!(
-            target: "hook",
-            "[migrate] mkdir {} failed: {}",
-            to.display(),
-            e
-        );
-        return;
+/// Copy the user's files from `old` to `new`, once; true if there were any.
+fn migrate(old: &Path, new: &Path) -> io::Result<bool> {
+    let marker = new.join(MARKER);
+    let has = |name| old.join(name).exists();
+    if old == new
+        || marker.exists()
+        || !(has("hook.conf.toml") || has("inject") || has("overrides"))
+    {
+        return Ok(false);
     }
-    let Ok(entries) = fs::read_dir(from) else {
-        warn!(
-            target: "hook",
-            "[migrate] read_dir {} failed",
-            from.display()
-        );
-        return;
-    };
-    for entry in entries.flatten() {
-        let src_path = entry.path();
-        let dst_path = to.join(entry.file_name());
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path);
-        } else if src_path.is_file() {
-            // Never overwrite an existing destination file — the user (or
-            // a prior partial migration) may have already populated it.
-            if dst_path.exists() {
-                continue;
-            }
-            if let Err(e) = fs::copy(&src_path, &dst_path) {
-                warn!(
-                    target: "hook",
-                    "[migrate] copy {} -> {} failed: {}",
-                    src_path.display(),
-                    dst_path.display(),
-                    e
-                );
-            }
-        }
-        // Symlinks / sockets / fifos are silently skipped — the legacy
-        // tree never produced any (it was managed entirely by Pouch's
-        // own fs::copy / fs::write calls), so encountering one is either
-        // tampering or a future-shape we don't want to follow blindly.
+    bootstrap::remove_untouched(new)?;
+    for name in ["hook.conf.toml", "inject"] {
+        copy(&old.join(name), &new.join(name))?;
     }
-    info!(
-        target: "hook",
-        "[migrate] copied dir {} -> {}",
-        from.display(),
-        to.display()
-    );
+    // Among so many files there may be one that can never be copied, and that
+    // must not cost time at every start.
+    if let Err(e) = copy(&old.join("overrides"), &new.join("overrides")) {
+        warn!(target: "hook", "[migrate] overrides/ is not complete: {e}");
+    }
+    fs::write(marker, "")?;
+    Ok(true)
 }
 
-/// macOS / other targets: nothing to migrate. The user-data root didn't
-/// change between v2.0.x and v2.1.0 on macOS.
-#[cfg(not(target_os = "windows"))]
-pub fn migrate_legacy_windows_data() {}
+/// Copy a file or a folder, if it exists, without replacing anything. A failure
+/// does not keep the other files of a folder from being copied.
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    if from.is_dir() {
+        fs::create_dir_all(to)?;
+        let mut result = Ok(());
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            result = result.and(copy(&entry.path(), &to.join(entry.file_name())));
+        }
+        return result;
+    }
+    if !from.exists() || to.exists() {
+        return Ok(());
+    }
+    // Pouch may be ended meanwhile, and half a file must not count as copied.
+    let unfinished = to.with_file_name("copying.part");
+    if let Some(folder) = to.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    fs::copy(from, &unfinished)?;
+    fs::rename(unfinished, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The folder of an old version, and an empty place for the new one.
+    fn folders() -> (tempfile::TempDir, tempfile::TempDir) {
+        let old = tempfile::tempdir().unwrap();
+        for (path, content) in [
+            ("hook.conf.toml", "# mine"),
+            ("inject/global.js", "// mine"),
+            ("overrides/a.example/deep/b.js", "edited"),
+            ("pouch.exe", "program"),
+        ] {
+            let path = old.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        (old, tempfile::tempdir().unwrap())
+    }
+
+    fn read(folder: &tempfile::TempDir, path: &str) -> String {
+        fs::read_to_string(folder.path().join(path)).unwrap_or_default()
+    }
+
+    #[test]
+    fn old_files_are_copied_once() {
+        let (old, new) = folders();
+        let root = new.path().join("Pouch");
+        assert!(migrate(old.path(), &root).unwrap());
+        assert_eq!(read(&new, "Pouch/hook.conf.toml"), "# mine");
+        assert_eq!(read(&new, "Pouch/inject/global.js"), "// mine");
+        assert_eq!(read(&new, "Pouch/overrides/a.example/deep/b.js"), "edited");
+        assert!(!root.join("pouch.exe").exists());
+        assert!(!root.join("copying.part").exists());
+        assert_eq!(read(&old, "hook.conf.toml"), "# mine");
+
+        // What the user deletes afterwards stays away.
+        fs::remove_file(root.join("inject/global.js")).unwrap();
+        assert!(!migrate(old.path(), &root).unwrap());
+        assert!(!root.join("inject/global.js").exists());
+    }
+
+    #[test]
+    fn nothing_the_user_has_changed_is_replaced() {
+        let (old, new) = folders();
+        fs::create_dir(new.path().join("inject")).unwrap();
+        fs::write(new.path().join("inject/global.js"), "// newer").unwrap();
+        assert!(migrate(old.path(), new.path()).unwrap());
+        assert_eq!(read(&new, "inject/global.js"), "// newer");
+        assert_eq!(read(&new, "hook.conf.toml"), "# mine");
+    }
+
+    #[test]
+    fn a_program_without_old_files_leaves_nothing_behind() {
+        let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert!(!migrate(old.path(), new.path()).unwrap());
+        assert_eq!(fs::read_dir(new.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_failure_is_tried_again_at_the_next_start() {
+        let (old, new) = folders();
+        // A file where a folder has to be.
+        fs::write(new.path().join("inject"), "").unwrap();
+        assert!(migrate(old.path(), new.path()).is_err());
+        assert_eq!(read(&new, "hook.conf.toml"), "# mine");
+        fs::remove_file(new.path().join("inject")).unwrap();
+        assert!(migrate(old.path(), new.path()).unwrap());
+        assert_eq!(read(&new, "inject/global.js"), "// mine");
+
+        // The cache does not hold up the rest.
+        let (old, new) = folders();
+        fs::write(new.path().join("overrides"), "").unwrap();
+        assert!(migrate(old.path(), new.path()).unwrap());
+        assert!(!migrate(old.path(), new.path()).unwrap());
+    }
+
+    #[test]
+    fn one_file_that_cannot_be_copied_does_not_hold_up_the_others() {
+        let (old, new) = folders();
+        for path in ["inject/a.js", "inject/site/x.js", "inject/z.js"] {
+            let path = old.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "// mine").unwrap();
+        }
+        fs::create_dir(new.path().join("inject")).unwrap();
+        fs::write(new.path().join("inject/site"), "").unwrap();
+        assert!(migrate(old.path(), new.path()).is_err());
+        assert_eq!(read(&new, "inject/a.js"), "// mine");
+        assert_eq!(read(&new, "inject/z.js"), "// mine");
+    }
+
+    #[test]
+    fn untouched_samples_make_room_for_old_files() {
+        let (old, new) = folders();
+        bootstrap::write_samples(new.path()).unwrap();
+        assert!(migrate(old.path(), new.path()).unwrap());
+        assert_eq!(read(&new, "hook.conf.toml"), "# mine");
+        assert_eq!(read(&new, "inject/global.js"), "// mine");
+    }
+}

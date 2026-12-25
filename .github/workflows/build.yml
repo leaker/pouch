@@ -44,21 +44,14 @@
 #         The raw portable binary copied from
 #         `src-tauri/target/release/pouch.exe`.
 #       * `Pouch-<version>.zip`
-#         A self-contained sample bundle with the layout:
-#             pouch.exe
-#             hook.conf.toml
-#             inject/
-#                 global.js
-#                 leelib.js
-#         The `overrides/` directory (which holds runtime-cached
-#         resources at dev/run time) is intentionally NOT included --
-#         shipping that data could leak local development state.
+#         The same binary as `pouch.exe`, for Scoop. Pouch writes its sample
+#         `hook.conf.toml` and `inject/` itself, into `%APPDATA%\Pouch`.
 #
 # Why we bypass tauri-action on Windows
 # -------------------------------------
 # Tauri's Windows bundler defaults to `.msi` (and optionally NSIS `.exe`
-# installer). For Pouch we want a *portable* `.exe` and a self-contained
-# `.zip` -- not an installer. Running `cargo build --release` directly inside
+# installer). For Pouch we want a *portable* `.exe` and a `.zip` of it --
+# not an installer. Running `cargo build --release` directly inside
 # `src-tauri/` produces exactly that, with no bundling overhead. tauri-action
 # remains the right tool for macOS where signing + notarization is
 # non-trivial to reimplement by hand.
@@ -432,7 +425,7 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # Windows build: portable .exe + zipped sample bundle, NO installer.
+  # Windows build: portable .exe + the same in a .zip, NO installer.
   # We bypass `tauri build` and call cargo directly because the only thing we
   # want from the Tauri toolchain on Windows is the linked binary -- no
   # WiX/NSIS bundling, no signing, no install metadata. Windows users install
@@ -489,10 +482,7 @@ jobs:
       #
       # Layout produced inside ./artifacts:
       #   Pouch-<version>.exe
-      #   Pouch-<version>.zip   (contains pouch.exe + config + inject/)
-      #
-      # The zip's inner layout intentionally puts files at the archive root
-      # so a user can unzip-and-run.
+      #   Pouch-<version>.zip   (contains pouch.exe)
       # ----------------------------------------------------------------------
       - name: Stage Windows artifacts
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -517,33 +507,13 @@ jobs:
             throw "Expected built binary not found: $exeSrc"
           }
 
-          # Staging directory whose contents become the zip's root entries.
-          $stage = Join-Path $repoRoot "stage-$assetBase"
-          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-          New-Item -ItemType Directory -Path $stage | Out-Null
-
-          # Copy the binary under its plain (unsuffixed) name -- that's what
-          # users will see after extracting the zip.
-          Copy-Item $exeSrc (Join-Path $stage "$crate.exe")
-
-          # Sample config + inject scripts live at the project root.
-          Copy-Item (Join-Path $repoRoot 'hook.conf.toml') $stage
-          Copy-Item (Join-Path $repoRoot 'inject') $stage -Recurse
-
-          # NOTE: overrides/ is intentionally not copied; it holds runtime
-          # cached resources and would leak local dev state into a release.
-
           # Final artifacts directory.
           $out = Join-Path $repoRoot 'artifacts'
           New-Item -ItemType Directory -Path $out -Force | Out-Null
 
-          # Zip the staged tree (contents-of-stage, not stage itself).
-          $zipPath = Join-Path $out "$assetBase.zip"
-          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath
-
-          # Also publish the bare .exe under the same tag-bearing name for
-          # users who don't need the sample inject/ tree.
+          # In the zip, the binary keeps its plain name: Scoop's manifest
+          # refers to it. The bare .exe gets the version into its name.
+          Compress-Archive -Path $exeSrc -DestinationPath (Join-Path $out "$assetBase.zip") -Force
           Copy-Item $exeSrc (Join-Path $out "$assetBase.exe")
 
           Write-Host 'Windows artifacts staged:'

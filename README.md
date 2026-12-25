@@ -60,7 +60,7 @@ For users without Homebrew or Scoop, grab the latest build from the [releases pa
 **Pick one to install:**
 
 - **macOS** — `Pouch-<version>.dmg` (universal binary, signed and notarized)
-- **Windows portable** — `Pouch-<version>.exe` (single binary, double-click to run) or `Pouch-<version>.zip` (binary plus sample `hook.conf.toml` and `inject/` folder)
+- **Windows portable** — `Pouch-<version>.exe` (single binary, double-click to run) or `Pouch-<version>.zip` (the same program, zipped)
 
 **Ignore these — they're used by Pouch's built-in updater (macOS only):**
 
@@ -80,7 +80,7 @@ Downloads go to your Downloads folder. On macOS the title bar shows how far they
 
 ### First run on Windows after upgrading from v2.0.x
 
-Starting with v2.1.0, Pouch stores its data in `%APPDATA%\Pouch\` instead of next to `pouch.exe`. On first launch after the upgrade, Pouch automatically moves your `hook.conf.toml`, `inject/`, and `overrides/` from the old portable location into `%APPDATA%\Pouch\`. The migration is one-shot — a marker file in the new directory prevents it from running again, so it's safe to keep upgrading.
+Since v2.1.0, Pouch keeps its data in `%APPDATA%\Pouch\` instead of next to `pouch.exe`. If you put the new `pouch.exe` in place of the old one, its first launch copies your `hook.conf.toml`, `inject/` and `overrides/` there; the old files stay where they are. Scoop gives every version a folder of its own, so copy the three yourself, from `~\scoop\apps\pouch\2.0.1\`.
 
 ## Configuration
 
@@ -91,7 +91,7 @@ Pouch reads a single TOML file on launch. On macOS, edit it and hit Reload (`Cmd
 | macOS | `~/Library/Application Support/Pouch/hook.conf.toml` |
 | Windows | `%APPDATA%\Pouch\hook.conf.toml` |
 
-A fully-commented default is seeded on first launch and never overwritten — open it in your editor and tweak in place.
+Pouch writes a fully commented one on first launch and never changes it afterwards — open it in your editor and tweak in place. To get a new copy, delete it and start Pouch again.
 
 ### Fields at a glance
 

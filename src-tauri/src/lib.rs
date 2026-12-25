@@ -11,7 +11,7 @@
 mod address;
 #[cfg(target_os = "macos")]
 mod alert;
-pub mod bootstrap;
+mod bootstrap;
 pub mod cache_store;
 #[cfg(target_os = "macos")]
 mod challenge;
@@ -24,7 +24,8 @@ mod failed_page;
 mod geometry;
 pub mod hook;
 pub mod inject;
-pub mod migrate;
+#[cfg(any(windows, test))]
+mod migrate;
 #[cfg(target_os = "macos")]
 mod mitm;
 #[cfg(target_os = "macos")]
@@ -296,26 +297,11 @@ pub fn run() {
 
     let build_result = builder
         .setup(|app| {
-            // 0a. One-shot migration: v2.0.x Windows release builds stored
-            //     `hook.conf.toml`, `inject/`, and `overrides/` next to
-            //     `pouch.exe`. v2.1.0 moves them to `%APPDATA%\Pouch\` so
-            //     user data survives scoop upgrades. Runs once (guarded by
-            //     a `.migrated-from-portable` marker file) and is a no-op
-            //     on macOS / dev builds.
+            // The user's files have to be in place before anything reads them.
+            #[cfg(windows)]
             migrate::migrate_legacy_windows_data();
+            bootstrap::bootstrap_user_dir();
 
-            // 0b. First-run bootstrap: on macOS prod the user-data
-            //    directory at `~/Library/Application Support/Pouch/`
-            //    doesn't exist yet on first launch; on Windows prod the
-            //    new `%APPDATA%\Pouch\` is also empty for fresh installs.
-            //    Copy the bundled sample (hook.conf.toml + inject/) out of
-            //    the platform `resource_dir()/sample/` so the resolver
-            //    chain in step 2 / `config::load` finds defaults to read.
-            //    No-op on dev builds.
-            bootstrap::bootstrap_user_dir(app.handle());
-
-            // 1a. Load config (now that bootstrap, if applicable, has
-            //     populated the user-data dir).
             let cfg = config::load();
             tracing::info!(
                 target: "hook",
@@ -324,8 +310,8 @@ pub fn run() {
             );
             let cache = cache_store::Cache::open();
 
-            // 1b. The proxy (macOS only). Windows get its port when they are
-            //     built.
+            // The proxy that the web views go through. A window learns its
+            // address when it is built.
             #[cfg(target_os = "macos")]
             {
                 if let Err(e) = mitm::start(cache) {
@@ -337,13 +323,13 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             app.manage(cache);
 
-            // 2. The user's own scripts.
+            // The user's own scripts.
             let scripts = inject::load();
             tracing::info!(target: "hook", "[startup] {} script(s) from inject/", scripts.len());
             app.manage(window::Settings::new(&cfg, scripts));
             app.manage(geometry::Memory::load());
 
-            // 3. Open a window for every address in the config file.
+            // A window for every address in the config file.
             let mistakes = cfg.mistakes();
             for url in cfg.startup_urls {
                 if let Err(e) = window::open(app.handle(), url) {
@@ -365,8 +351,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             tauri::async_runtime::spawn(mitm::old_root::remove(app.handle().clone()));
 
-            // 4. Look for an update soon after the first page, and then about
-            //    once a day for those who leave Pouch open.
+            // Look for an update soon after the first page, and then about
+            // once a day for those who leave Pouch open.
             if cfg.auto_check {
                 let app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
