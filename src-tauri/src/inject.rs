@@ -263,7 +263,8 @@ fn script(place: &str, text: &str) -> Result<String, Unused> {
 /// - `*://` is any protocol.
 /// - `https://*.example.com/` is `example.com` and all hosts below it.
 /// - `<all_urls>` is every address that has a protocol.
-/// - `https://example.com` is the whole site, and `example.com/` as well.
+/// - `https://example.com` is the whole site.
+/// - `example.com` and `*.example.com` are the same with any protocol.
 ///
 /// Otherwise `https://other.example/?://www.example.com/` would get the scripts
 /// for `*://www.example.com/*`, and so would a frame of that site with
@@ -271,24 +272,18 @@ fn script(place: &str, text: &str) -> Result<String, Unused> {
 fn globs(rule: &str) -> Vec<(String, usize)> {
     // JavaScript counts in UTF-16.
     let length = |text: &str| text.encode_utf16().count();
-    let names_no_path = |rule: &str| !rule.contains('/') && !rule.ends_with('*');
+    // Such as `*example*`: whatever has that in it.
+    let is_text = rule.starts_with('*') && !rule.starts_with("*.");
     let is_page_of_no_site = ["about:", "blob:", "data:"]
         .iter()
         .any(|protocol| rule.starts_with(protocol));
     let (protocol, rest) = match rule.split_once("://") {
         Some(parts) => parts,
         None if rule == "<all_urls>" => ("*", "*"),
-        None if rule.starts_with('*') || is_page_of_no_site => {
-            let mut all = vec![(rule.to_owned(), 0)];
-            // This may mean the end of an address or a site: `*.html`, `*.com`.
-            if rule.starts_with("*.") && names_no_path(rule) {
-                all.extend(globs(&format!("*://{rule}")));
-            }
-            return all;
-        }
+        None if is_text || is_page_of_no_site => return vec![(rule.to_owned(), 0)],
         None => ("*", rule),
     };
-    let whole_site = names_no_path(rest);
+    let whole_site = !rest.contains('/') && !rest.ends_with('*');
     let rest = &format!("{rest}{}", if whole_site { "/*" } else { "" });
     match rest
         .strip_prefix("*.")
@@ -572,12 +567,25 @@ mod tests {
             (
                 "*.example.com",
                 &["https://a.example.com/", "https://example.com/b"],
-                &["https://other.example/a.example.com/"],
+                &[
+                    "https://other.example/a.example.com/",
+                    "https://other.example/?a.example.com",
+                    "https://other.example/#.example.com",
+                    "about:blank#a.example.com",
+                ],
             ),
             (
-                "*.html",
-                &["https://example.com/a.html"],
-                &["https://example.com/a.html?b"],
+                "*.example.com/a*",
+                &["https://a.example.com/ab", "http://example.com/a"],
+                &[
+                    "https://a.example.com/b",
+                    "https://other.example/?.example.com/a",
+                ],
+            ),
+            (
+                "*example*",
+                &["https://example.com/", "https://a.test/?example"],
+                &["https://a.test/"],
             ),
             ("about:blank", &["about:blank"], &["about:blank#a"]),
             (
