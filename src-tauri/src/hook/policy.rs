@@ -251,16 +251,19 @@ impl Request {
     /// Checksums of the request headers that this response depends on.
     fn varying(&self, response: &HeaderMap) -> BTreeMap<String, Option<u32>> {
         let signed_in = self.headers.contains_key(header::AUTHORIZATION);
+        // Few sites say that a page is another one after signing in. Load
+        // balancers send cookies with everything, so building blocks do not
+        // count, neither here nor below.
+        let depends_on_cookies = !response
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(is_building_block);
         // A page that comes with a cookie often holds a token that only works
-        // together with it, and the cookie is not saved. Load balancers send
-        // cookies with everything, so this does not count for building blocks.
-        let for_one_visit = response.contains_key(header::SET_COOKIE)
-            && !response
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(is_building_block);
+        // together with it, and the cookie is not saved.
+        let for_one_visit = depends_on_cookies && response.contains_key(header::SET_COOKIE);
         tokens(response, header::VARY)
             .chain(signed_in.then(|| header::AUTHORIZATION.to_string()))
+            .chain(depends_on_cookies.then(|| header::COOKIE.to_string()))
             .chain(for_one_visit.then(|| "*".to_string()))
             // These never change here, or have a rule of their own.
             .filter(|name| {
@@ -282,13 +285,16 @@ impl Request {
             .collect()
     }
 
-    /// Save a response that [`Self::keep`] approved of. Blocks.
+    /// Save a response that [`Self::keep`] approved of. If the site had to be
+    /// asked for a page, this is the version that the user sees and may want to
+    /// edit, so it replaces an untouched copy. Blocks.
     pub fn save(&self, cache: &Cache, body: &[u8], metadata: Metadata) {
         if body.is_empty() {
             debug!(target: "hook", "not saved (empty): {}", self.key);
             return;
         }
-        match cache.write(&self.key, body, metadata, self.wants_a_new_copy()) {
+        let renew = self.wants_a_new_copy() || is_page(&self.headers);
+        match cache.write(&self.key, body, metadata, renew) {
             Ok(WriteOutcome::Stored) => {
                 info!(target: TRAFFIC, "saved {} ({} bytes)", self.key, body.len());
             }
@@ -614,6 +620,31 @@ mod tests {
             assert_eq!(request.find(&cache).is_some(), answers, "{content_type}");
             edit(&folder);
             assert!(request.find(&cache).is_some(), "{content_type}");
+        }
+    }
+
+    /// Signing in, signing out, another account.
+    #[test]
+    fn a_page_is_asked_for_again_when_the_cookies_have_changed() {
+        const PAGE: (&str, &str) = ("content-type", "text/html");
+        const STRANGER: Lines = &[("accept", "text/html")];
+        const BOB: Lines = &[("accept", "text/html"), ("cookie", "sid=bob")];
+        let (folder, cache) = cache_with(&get(URL, STRANGER), b"please sign in", &[PAGE]);
+        assert!(get(URL, STRANGER).find(&cache).is_some());
+        assert!(get(URL, BOB).find(&cache).is_none());
+
+        let metadata = get(URL, BOB).keep(StatusCode::OK, &map(&[PAGE])).unwrap();
+        get(URL, BOB).save(&cache, b"hello bob", metadata);
+        assert_eq!(get(URL, BOB).find(&cache).unwrap().body, b"hello bob");
+        assert!(get(URL, STRANGER).find(&cache).is_none());
+        edit(&folder);
+        assert!(get(URL, STRANGER).find(&cache).is_some());
+
+        for (content_type, answers) in [("application/json", false), (SCRIPT.1, true)] {
+            let (_folder, cache) =
+                cache_with(&get(URL, &[]), b"1", &[("content-type", content_type)]);
+            let found = get(URL, &[("cookie", "sid=bob")]).find(&cache);
+            assert_eq!(found.is_some(), answers, "{content_type}");
         }
     }
 
