@@ -103,7 +103,7 @@ Since v2.1.0, Pouch keeps its data in `%APPDATA%\Pouch\` instead of next to `pou
 
 ## Configuration
 
-Pouch reads a single TOML file on launch. On macOS, edit it and choose View → Reload from Config (`Option+Cmd+R`) to apply it; that restarts Pouch. On Windows, quit and relaunch to pick up changes.
+Pouch reads a single TOML file on launch. On macOS, edit it and choose View → Restart and Reload Config (`Option+Cmd+R`) to apply it. On Windows, quit and relaunch to pick up changes.
 
 | Platform | Path |
 |---|---|

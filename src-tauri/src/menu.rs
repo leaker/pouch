@@ -117,7 +117,7 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .separator()
         .item(&entry(
             RELOAD_CONFIG,
-            "Reload from Config",
+            "Restart and Reload Config",
             Some("Cmd+Alt+R"),
         )?)
         .build()?;

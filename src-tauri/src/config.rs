@@ -1,6 +1,6 @@
 //! What the user sets in `hook.conf.toml`.
 //!
-//! The file is read once, at startup; "Reload from Config" restarts Pouch.
+//! The file is read once, at startup; "Restart and Reload Config" starts Pouch anew.
 //! Each setting and each entry of a list stands for itself: Pouch uses what it
 //! understands, leaves out the rest, and tells the user which line to correct.
 

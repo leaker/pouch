@@ -248,7 +248,7 @@ async fn ask_for_runtime(app: &AppHandle) {
 /// Tell the user what is wrong in `hook.conf.toml`.
 async fn show_mistakes(app: &AppHandle, mistakes: &str) {
     let again = if cfg!(target_os = "macos") {
-        "choose View > Reload from Config"
+        "choose View > Restart and Reload Config"
     } else {
         "start Pouch again"
     };
