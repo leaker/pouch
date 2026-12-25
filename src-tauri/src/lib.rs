@@ -33,6 +33,8 @@ mod objc;
 mod prompt;
 #[cfg(target_os = "macos")]
 mod recent;
+#[cfg(target_os = "macos")]
+mod sign_in;
 pub mod storage;
 #[cfg(target_os = "macos")]
 mod titlebar;

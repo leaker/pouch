@@ -212,11 +212,13 @@ define_class!(
         #[unsafe(method(download:didReceiveAuthenticationChallenge:completionHandler:))]
         fn did_receive_challenge(
             &self,
-            _: &WKDownload,
+            download: &WKDownload,
             challenge: &NSURLAuthenticationChallenge,
             done: &challenge::Answer,
         ) {
-            challenge::answer(challenge, done);
+            // SAFETY: a plain getter.
+            let view = unsafe { download.webView() };
+            challenge::answer(challenge, view.as_deref(), done);
         }
 
         #[unsafe(method(downloadDidFinish:))]
