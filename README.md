@@ -185,6 +185,16 @@ Put a `.js` file anywhere under `inject/` and declare which URLs it runs on with
 
 On macOS, reload the page (`Cmd+R`) to run what you have changed or added. On Windows, start Pouch again.
 
+To add styles, use this as the body of the script. It works at once, while the page still has no elements:
+
+```js
+const styles = new CSSStyleSheet();
+styles.replaceSync(`
+  body { background: #111; color: #ddd; }
+`);
+document.adoptedStyleSheets.push(styles);
+```
+
 Rules:
 
 - **`@match`** — required. Glob form by default: `*` matches any characters, crossing `/`. As in Tampermonkey, `https://*.example.com/*` includes `example.com` itself, `*://` is any protocol, and `<all_urls>` is every page and frame. A rule that starts with `*.` names a site as well: `*.example.com`. An address without a path, such as `https://example.com`, is the whole site. Without a port, a rule is for every port of the site: `http://localhost/*` includes `http://localhost:3000/`. Prefix with `regex:` to switch to a real regex (`@match regex:^https://(api|cdn)\.example\.com/`). Multiple `@match` lines are allowed; any one matching triggers the rule. If a script holds something private, such as a token, use the glob form with the whole host name: a page that is out to read your scripts can fool a regex, but not a glob.

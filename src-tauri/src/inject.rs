@@ -238,7 +238,10 @@ fn find_files(folder: &Path, files: &mut Vec<PathBuf>, skip: &mut impl FnMut(&Pa
                 files.push(path);
             } else if extension.eq_ignore_ascii_case("css") {
                 // Some similar tools take style sheets.
-                skip(&path, "Pouch only runs .js files".into());
+                skip(
+                    &path,
+                    "Pouch only runs .js files. A script can add styles, see README.md".into(),
+                );
             }
         }
     }
@@ -513,7 +516,8 @@ mod tests {
         for name in ["dark.CSS", "notes.txt", "data.json", "script"] {
             std::fs::write(folder.path().join(name), "x").unwrap();
         }
-        let expected = ["dark.CSS: Pouch only runs .js files"];
+        let expected =
+            ["dark.CSS: Pouch only runs .js files. A script can add styles, see README.md"];
         assert_eq!(scan(folder.path()).mistakes(), expected);
     }
 
