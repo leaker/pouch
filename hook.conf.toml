@@ -44,16 +44,16 @@ startup_urls = ["https://www.leelib.com"]
 #                  maximised, not fullscreen.
 #   "inherit"    — where and how large the last window was when you left it,
 #                  maximised or fullscreen included (kept in storage.db next
-#                  to this file). The same as "default" on first launch, or
-#                  when the screen it was on is gone. Default when the field
-#                  is omitted.
+#                  to this file). The same as "default" on first launch. If
+#                  the screen it was on is gone, only the size counts. Default
+#                  when the field is omitted.
 #   "maximized"  — fill the OS work area (excludes macOS menubar/dock and
 #                  the Windows taskbar).
 #   "fullscreen" — real fullscreen, hides window chrome (title bar, traffic
 #                  lights, taskbar).
 #   { width = <px>, height = <px> }
-#                — fixed logical-pixel inner size (DPR-independent). A zero
-#                  opens the window maximised.
+#                — fixed logical-pixel inner size (DPR-independent), at least
+#                  100 by 100. A zero opens the window maximised.
 window_dimensions = "inherit"
 
 # -----------------------------------------------------------------------------

@@ -5,14 +5,14 @@
 
 > Desktop browser for tweaking any site — inject scripts, swap resources, persist overrides.
 
-Pouch turns any web page into a standalone desktop app on macOS and Windows, then lets you stack your own changes on top: drop in a userscript and it runs at `document_start`; save a tweaked copy of any served file and Pouch serves it back on the next reload. Cookies, origin, and session behavior match the live site exactly — you're not rewriting the page, you're layering on top of it.
+Pouch turns any web page into a standalone desktop app on macOS and Windows, then lets you stack your own changes on top: drop in a userscript and it runs at `document_start`; change the copy that Pouch keeps of a file and the page gets yours on the next reload. The page keeps its address, its cookies and your login.
 
 ## Features
 
 - Run any web page as a standalone desktop app — one entry in a config file, no wrapper code to write.
 - Open multiple pages at once; each gets its own window, all sharing the same cookies and storage.
 - Inject your own JavaScript with Tampermonkey-style `@match` rules — runs before the page's own scripts.
-- Replace any served file (JS, CSS, image, HTML…) with a local copy, just by editing the file on disk.
+- Replace the files a page loads (JS, CSS, images, HTML…), just by editing the copies on disk.
 - Tweaks survive reloads automatically — no DevTools session to keep open, no rebuild step.
 - Skip the cache on chosen hosts or URL patterns (analytics, telemetry, CDNs) so they always hit the network.
 - Configure startup URLs, window size, and ignore rules in a single TOML file with inline docs.
@@ -130,7 +130,7 @@ If something in the file is wrong, Pouch leaves out only that setting or list en
 
 ## Updates
 
-Pouch looks for a new release on GitHub about five seconds after launch, and again every 24 hours while it is running. You only hear about it if there is one. Choose **Later**, and Pouch comes back to that version a day later at the earliest, however often you start it.
+Pouch looks for a new release on GitHub about five seconds after launch, and again every 24 hours while it is running. You only hear about it if there is one. Choose **Later**, and Pouch does not mention that version for the next 20 hours, however often you start it.
 
 To switch these checks off, set this in `hook.conf.toml`:
 
@@ -187,19 +187,21 @@ On macOS, reload the page (`Cmd+R`) to run what you have changed or added. On Wi
 
 Rules:
 
-- **`@match`** — required. Glob form by default: `*` matches any characters, crossing `/`. As in Tampermonkey, `https://*.example.com/*` includes `example.com` itself, `*://` is any protocol, and `<all_urls>` is every page and frame. An address without a path, such as `https://example.com`, is the whole site. Prefix with `regex:` to switch to a real regex (`@match regex:^https://(api|cdn)\.example\.com/`). Multiple `@match` lines are allowed; any one matching triggers the rule. If a script holds something private, such as a token, use the glob form with the whole host name: a page that is out to read your scripts can fool a regex, but not a glob.
+- **`@match`** — required. Glob form by default: `*` matches any characters, crossing `/`. As in Tampermonkey, `https://*.example.com/*` includes `example.com` itself, `*://` is any protocol, and `<all_urls>` is every page and frame. A rule that starts with `*.` names a site as well: `*.example.com`. An address without a path, such as `https://example.com`, is the whole site. A port belongs to the address: `http://localhost:3000/*`. Prefix with `regex:` to switch to a real regex (`@match regex:^https://(api|cdn)\.example\.com/`). Multiple `@match` lines are allowed; any one matching triggers the rule. If a script holds something private, such as a token, use the glob form with the whole host name: a page that is out to read your scripts can fool a regex, but not a glob.
 - **`@name`** — optional label for messages in the console.
 - **No `@match` line** → the file does not run, and Pouch tells you so once. Comment out every `@match` to disable a script temporarily without deleting it.
 - Scripts run at **document_start**, before the page's own JavaScript, one after another in the order of their paths. A site's Content Security Policy does not stop them. An error in one script, even a typo, never breaks the others; the inspector's console shows it.
 - A frame inside a page only runs the scripts whose `@match` lines match the frame's own address.
 - A bare `@match *` is the top-frame startup fallback only. It does not run in iframes; add an explicit iframe URL glob or regex when you want a script to run inside a frame.
 - SPA route changes do **not** re-trigger scripts. Hook the History API yourself if you need that.
+- Scripts share `window` with the page. When they start, the page has no elements yet: wait for `DOMContentLoaded`, or use a `MutationObserver`.
+- Pouch reads `@match` and `@name`. Other lines of a Tampermonkey header, such as `@exclude`, `@include`, `@require`, `@resource`, `@run-at`, `@noframes` or `@grant`, have no effect, and there are no `GM_` functions.
 
 A safer default than `@match *` is `@match https://*`, which skips `about:blank` and `data:` frames.
 
 ### Replace served files (overrides)
 
-The first time Pouch fetches a resource it stashes the response under `overrides/<host>/<path>`, with a small `.meta.json` sidecar holding the original headers. On the next load Pouch serves the file straight from disk — no network request.
+When a page loads a file for the first time, Pouch stashes it under `overrides/<host>/<path>`, with a small `.meta.json` sidecar holding the original headers. On the next load Pouch serves the file straight from disk — no network request.
 
 ```
 overrides/
@@ -217,12 +219,31 @@ Two more names you may come across: when an address is both a page and a folder,
 
 To customize a response, edit the file on disk and reload. To fall back to the live response, delete the file (and its `.meta.json`) — Pouch will refetch and re-cache on the next load.
 
-Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
+Pouch goes on using a stashed file until you delete it, also when the site has a newer one. If a page looks out of date, delete the folder of its host. Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
+
+Some things are not stashed: errors and redirects, answers to anything but `GET`, answers that the site does not want stored (`Cache-Control` with `private`, `no-store`, `no-cache` or `max-age=0`), streams, downloads, and files of more than 512 MB. If you want to replace one of them and its address has no `?`, make the file yourself. Pages from your own computer (`localhost`, `127.0.0.1`) load without Pouch in between.
+
+Good to know when you make or edit files:
+
+- A page is `index.html`: `https://example.com/blog/` is `overrides/example.com/blog/index.html`.
+- A file you make yourself needs no sidecar.
+- The sidecar's `forwarded_headers` are the response headers that the page sees. Change them there, or write a sidecar with only the ones you need.
+- An empty file blocks a request.
+- If the page names a checksum for a file (`integrity="sha384-…"`), the browser refuses your version. Remove that attribute from the stashed HTML page.
+- If a page of another site loads a data file of yours, such as JSON, the file needs this sidecar: `{"forwarded_headers": [["Access-Control-Allow-Origin", "*"]]}`.
 
 On Windows, WebView2 limits what Pouch can reach:
 
 - The page of a frame that belongs to another site, and files loaded by web workers, are not stashed automatically. Put the file in `overrides/` yourself and Pouch serves it.
 - When such a frame contains a frame of yet another site, the files in that inner frame are neither stashed nor replaced.
+
+## Move to another computer
+
+Copy `hook.conf.toml`, `inject/` and `overrides/` from the data folder to the one on the other computer. Logins and cookies stay behind; sign in again there.
+
+## If something goes wrong
+
+Pouch writes what it does to `logs/pouch.log` in its data folder, and keeps the log of the run before as `pouch-before.log`. Please [open an issue](https://github.com/leaker/pouch/issues) and attach the log of the run in which it happened. Queries, passwords and your user name are left out, but the log names your scripts and the sites that had problems, so have a look at it first.
 
 ## Uninstall
 
@@ -233,7 +254,7 @@ brew uninstall --cask pouch         # remove the app only
 brew uninstall --cask --zap pouch   # remove the app AND your data
 ```
 
-> **Warning**: `--zap` permanently deletes your inject scripts, overrides cache, and `hook.conf.toml` — everything under `~/Library/Application Support/Pouch/` plus related WebView caches. Back up your `inject/` folder first if you want to keep your work. Drop `--zap` to keep your data and reinstall later.
+> **Warning**: `--zap` moves everything under `~/Library/Application Support/Pouch/` to the Trash — your scripts, `overrides/` and `hook.conf.toml` — and your logins and cookies, too. Take what you want to keep out of the Trash before you empty it. Drop `--zap` to keep your data and reinstall later.
 
 If you never ran a version newer than 2.1.3, a trusted certificate stays in your Keychain. Open Keychain Access, search for "Pouch Root CA", and delete it.
 
@@ -242,11 +263,15 @@ If you never ran a version newer than 2.1.3, a trusted certificate stays in your
 - **Scoop**: `scoop uninstall pouch`.
 - **Portable**: delete `pouch.exe` (and the surrounding folder if you extracted the zip).
 
-In all cases, your data in `%APPDATA%\Pouch\` is left in place. Delete that folder manually if you want a clean slate.
+In all cases, your data stays: scripts, `overrides/` and `hook.conf.toml` in `%APPDATA%\Pouch\`, logins and cookies in `%LOCALAPPDATA%\com.leelib.pouch\`. Delete both folders if you want a clean slate.
 
 ### Manual install (macOS)
 
-Drag `Pouch.app` to the Trash. Remove `~/Library/Application Support/Pouch/` if you want to wipe your tweaks too.
+Drag `Pouch.app` to the Trash. If you want to wipe your data, too, remove these from `~/Library/`:
+
+- `Application Support/Pouch` — scripts, `overrides/` and `hook.conf.toml`
+- `WebKit/com.leelib.pouch`, `HTTPStorages/com.leelib.pouch` and `Caches/com.leelib.pouch` — logins, cookies and the web view's cache
+- `Preferences/com.leelib.pouch.plist` and `Saved Application State/com.leelib.pouch.savedState`
 
 ## Build from source
 

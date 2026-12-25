@@ -32,7 +32,7 @@ It is intended for the maintainer. End users do not need to read this.
 6. Wait. From here everything is automated:
    - The tag push triggers `.github/workflows/build.yml`, which builds the
      macOS `.dmg` (signed + notarized) and Windows `.exe` / `.zip`, then
-     publishes a GitHub Release with all three assets attached.
+     publishes a GitHub Release with all assets attached.
    - In the same release job, immediately after the Release assets are
      uploaded, `build.yml` computes sha256 values from the local
      `Pouch-X.Y.Z.dmg` + `Pouch-X.Y.Z.zip` artifacts and pushes a

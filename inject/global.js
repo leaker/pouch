@@ -13,8 +13,7 @@
  *   1. No injection at all → delete everything in the `inject/` directory.
  *   2. Drop just this rule → delete this .js file.
  *   3. Disable temporarily without deleting → comment out every `@match` line.
- *      A file with no `@match` will warn and be skipped at startup; other
- *      scripts are unaffected.
+ *      The file then does not run; other scripts are unaffected.
  *   4. Change the trigger conditions → edit `@match`:
  *        - glob form: use `*` as a wildcard (e.g. `@match https://*.example.com/*`)
  *        - regex form: prefix with `regex:` (e.g. `@match regex:^https://(a|b)\.com/`)
