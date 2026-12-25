@@ -4,9 +4,12 @@
 //!
 //! A file that the user made or changed always answers. An untouched copy is
 //! only a cache: it steps back when the page wants live data, or when the site
-//! may have answered this request differently. Unless the user switches
-//! `static_files_only` off, Pouch keeps copies of static files only, so that
-//! sites work as in any browser; see [`Request::not_static`].
+//! may have answered this request differently.
+//!
+//! Unless the user switches `static_files_only` off, sites work as in any
+//! browser: Pouch keeps copies of static files only (see
+//! [`Request::not_static`]), and once the time is up for which the site lets
+//! them be used, it asks for a newer one.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -15,7 +18,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use http::header::{self, AsHeaderName, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Response, StatusCode};
 use time::format_description::well_known::{Rfc2822, Rfc3339};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use tracing::{debug, info, warn};
 use url::{Host, Url};
 
@@ -67,6 +70,13 @@ pub fn set_static_files_only(on: bool) {
     let _ = STATIC_FILES_ONLY.set(on);
 }
 
+/// What there is in `overrides/` for a request.
+pub struct Found {
+    pub file: Stored,
+    /// It is an untouched copy, and the site may have a newer version by now.
+    pub is_outdated: bool,
+}
+
 /// A request that Pouch has a say in.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -100,21 +110,33 @@ impl Request {
     }
 
     /// The file that answers this request, if there is one. Blocks.
+    #[cfg(any(windows, test))]
     pub fn find(&self, cache: &Cache) -> Option<Stored> {
-        let stored = cache.read(&self.key)?;
-        let answers = stored.edited || self.fits(&stored.metadata);
+        let found = self.look_up(cache)?;
+        (!found.is_outdated).then_some(found.file)
+    }
+
+    /// The file for this request, unless it is a copy of another answer. Blocks.
+    pub fn look_up(&self, cache: &Cache) -> Option<Found> {
+        let file = cache.read(&self.key)?;
+        let fits = file.edited || self.fits(&file.metadata);
+        let is_outdated = !file.edited && self.is_outdated(&file.metadata);
         debug!(
             target: "hook",
             "{} {} ({} bytes, {})",
-            if answers { "answered from" } else { "not answered from" },
+            if fits && !is_outdated { "answered from" } else { "not answered from" },
             self.key,
-            stored.body.len(),
-            if stored.edited { "edited" } else { "untouched" }
+            file.body.len(),
+            match (file.edited, is_outdated) {
+                (true, _) => "edited",
+                (false, true) => "outdated",
+                (false, false) => "untouched",
+            }
         );
-        if stored.edited {
+        if file.edited {
             self.tell_that_it_answers();
         }
-        answers.then_some(stored)
+        fits.then_some(Found { file, is_outdated })
     }
 
     /// The log says once which files of the user's own are in use. Nothing else
@@ -178,6 +200,12 @@ impl Request {
             essence => is_building_block(essence) && (is_named || reusable == Some(true)),
         };
         (!is_static).then_some("not a static file")
+    }
+
+    /// Whether the site has to be asked for a newer version of this copy.
+    /// Without `static_files_only`, copies stay until the user wants new ones.
+    fn is_outdated(&self, copy: &Metadata) -> bool {
+        self.static_files_only && !is_current(copy, OffsetDateTime::now_utc())
     }
 
     /// The site of the page that asks, if the headers saved with the file keep
@@ -337,21 +365,81 @@ impl Request {
             .collect()
     }
 
+    /// Have the site send the file only if it has another one than `copy`, as
+    /// far as that has a version, and the web view does not ask for one itself.
+    /// Without another one, the site answers with "not modified".
+    #[cfg(any(target_os = "macos", test))]
+    pub fn ask_for_newer(headers: &mut HeaderMap, copy: &Metadata) -> bool {
+        const CONDITIONS: [HeaderName; 5] = [
+            header::IF_MATCH,
+            header::IF_MODIFIED_SINCE,
+            header::IF_NONE_MATCH,
+            header::IF_RANGE,
+            header::IF_UNMODIFIED_SINCE,
+        ];
+        if CONDITIONS.iter().any(|name| headers.contains_key(name)) {
+            return false;
+        }
+        for (name, version) in [
+            (header::IF_NONE_MATCH, &copy.etag),
+            (header::IF_MODIFIED_SINCE, &copy.last_modified),
+        ] {
+            let value = version.as_deref().map(HeaderValue::from_str);
+            if let Some(Ok(value)) = value {
+                headers.insert(name, value);
+            }
+        }
+        CONDITIONS.iter().any(|name| headers.contains_key(name))
+    }
+
+    /// The site has no newer version than the copy in `cache`, so the time for
+    /// which that can be used starts again. Blocks.
+    pub fn confirm(&self, cache: &Cache, response: &HeaderMap) {
+        let amended = cache.amend(&self.key, |copy| {
+            for name in [header::CACHE_CONTROL, header::EXPIRES] {
+                if !response.contains_key(&name) {
+                    continue;
+                }
+                let is_other =
+                    |(known, _): &(String, String)| !known.eq_ignore_ascii_case(name.as_str());
+                copy.forwarded_headers.retain(is_other);
+                let lines = response.get_all(&name).into_iter();
+                let lines =
+                    lines.filter_map(|value| Some((name.to_string(), value.to_str().ok()?.into())));
+                copy.forwarded_headers.extend(lines);
+            }
+            copy.saved_at = cache_store::timestamp();
+            // Otherwise the site is asked each time anyway.
+            is_current(copy, OffsetDateTime::now_utc())
+        });
+        if let Err(e) = amended {
+            warn!(target: "hook", "cannot save that {} is current: {e}", self.key);
+        }
+    }
+
     /// Save a response that [`Self::keep`] approved of. If the site had to be
     /// asked for a page, this is the version that the user sees and may want to
-    /// edit, so it replaces an untouched copy. Blocks.
+    /// edit, so it replaces an untouched copy, as it does one that is out of
+    /// date. Blocks.
     pub fn save(&self, cache: &Cache, body: &[u8], metadata: Metadata) {
         if body.is_empty() {
             debug!(target: "hook", "not saved (empty): {}", self.key);
             return;
         }
-        let renew = self.wants_a_new_copy() || is_page(&self.headers);
+        let is_outdated = cache
+            .read(&self.key)
+            .is_some_and(|copy| !copy.edited && self.is_outdated(&copy.metadata));
+        let renew = is_outdated || self.wants_a_new_copy() || is_page(&self.headers);
         match cache.write(&self.key, body, metadata, renew) {
             Ok(WriteOutcome::Stored) => {
                 info!(target: TRAFFIC, "saved {} ({} bytes)", self.key, body.len());
             }
             Ok(WriteOutcome::KeptExisting) => {
                 debug!(target: "hook", "not saved (there is a file): {}", self.key);
+                if is_outdated {
+                    // The site sent the same file again.
+                    self.confirm(cache, &HeaderMap::new());
+                }
             }
             Err(e) => warn!(target: "hook", "cannot save {}: {e}", self.key),
         }
@@ -363,6 +451,31 @@ pub fn single_use(response: &HeaderMap) -> Option<&'static str> {
     ["no-store", "no-cache", "max-age=0", "s-maxage=0"]
         .into_iter()
         .find(|directive| has_directive(response, directive))
+}
+
+/// Whether the time for which the site lets a copy be used is not over at `now`.
+fn is_current(copy: &Metadata, now: OffsetDateTime) -> bool {
+    OffsetDateTime::parse(&copy.saved_at, &Rfc3339)
+        .is_ok_and(|saved| (Duration::ZERO..lifetime(copy, saved)).contains(&(now - saved)))
+}
+
+/// For how long a copy can be used, as browsers calculate it (RFC 9111, 4.2).
+/// The time that the file spent in other caches is not known any more.
+fn lifetime(copy: &Metadata, saved: OffsetDateTime) -> Duration {
+    let headers = header_map(&copy.forwarded_headers);
+    if has_directive(&headers, "max-age") {
+        let seconds = directives(&headers)
+            .find_map(|directive| directive.strip_prefix("max-age=")?.parse::<u32>().ok());
+        return Duration::seconds(seconds.unwrap_or_default().into());
+    }
+    let date = |text: &str| OffsetDateTime::parse(text, &Rfc2822).ok();
+    if let Some(expires) = copy.header("expires") {
+        return date(expires).map_or(Duration::ZERO, |expires| expires - saved);
+    }
+    // The site leaves it open. What has not changed for long will hardly do so
+    // right now.
+    let changed = copy.last_modified.as_deref().and_then(date);
+    changed.map_or(Duration::ZERO, |changed| (saved - changed) / 10)
 }
 
 /// Whether the site lets a file be used again, if it says anything about that.
@@ -400,14 +513,18 @@ fn header_map(lines: &[(String, String)]) -> HeaderMap {
 }
 
 /// Whether any `Cache-Control` line contains `wanted`, which is either a name
-/// (`private`) or a name with a value (`max-age=0`). Some sites separate them
-/// with a semicolon.
+/// (`private`) or a name with a value (`max-age=0`).
 pub fn has_directive(headers: &HeaderMap, wanted: &str) -> bool {
-    tokens(headers, header::CACHE_CONTROL).any(|token| {
-        token.split(';').any(|directive| {
-            let directive = directive.replace([' ', '"'], "");
-            directive == wanted || directive.split('=').next() == Some(wanted)
-        })
+    directives(headers)
+        .any(|directive| directive == wanted || directive.split('=').next() == Some(wanted))
+}
+
+/// What all `Cache-Control` lines say. Some sites separate the parts with a
+/// semicolon.
+fn directives(headers: &HeaderMap) -> impl Iterator<Item = String> + '_ {
+    tokens(headers, header::CACHE_CONTROL).flat_map(|token| {
+        let parts = token.split(';').map(|part| part.replace([' ', '"'], ""));
+        parts.collect::<Vec<_>>()
     })
 }
 
@@ -1023,11 +1140,157 @@ mod tests {
         }
     }
 
+    #[test]
+    fn copies_are_current_as_long_as_in_a_browser() {
+        const CHANGED: (&str, &str) = ("last-modified", "Tue, 15 Dec 2026 00:00:00 GMT");
+        const HOUR: i64 = 3600;
+        let cases: &[(Lines, i64)] = &[
+            (&[("cache-control", "public, max-age=600")], 600),
+            (
+                &[("cache-control", "max-age=\"600\"; public"), CHANGED],
+                600,
+            ),
+            (&[("cache-control", "max-age=99999999999")], 0),
+            (&[("cache-control", "max-age")], 0),
+            (
+                &[
+                    ("cache-control", "max-age=600"),
+                    ("expires", "Fri, 25 Dec 2026 01:00:00 GMT"),
+                ],
+                600,
+            ),
+            (&[("expires", "Fri, 25 Dec 2026 01:00:00 GMT")], HOUR),
+            (&[("expires", "Thu, 24 Dec 2026 01:00:00 GMT")], 0),
+            (&[("expires", "0"), CHANGED], 0),
+            // A tenth of the ten days since then.
+            (&[CHANGED], 24 * HOUR),
+            (&[("cache-control", "public"), CHANGED], 24 * HOUR),
+            (&[("last-modified", "yesterday")], 0),
+            (&[], 0),
+        ];
+        let saved = time::macros::datetime!(2026-12-25 00:00 UTC);
+        for (response, seconds) in cases {
+            let mut copy = get(URL, &[]).keep(StatusCode::OK, &map(response)).unwrap();
+            copy.saved_at = saved.format(&Rfc3339).unwrap();
+            let current = |seconds| is_current(&copy, saved + Duration::seconds(seconds));
+            assert_eq!(current(seconds - 1), *seconds > 0, "{response:?}");
+            assert!(!current(*seconds), "{response:?}");
+            // Someone corrected the clock.
+            assert!(!current(-1), "{response:?}");
+        }
+    }
+
+    /// The copy of what `response` brought, `seconds` ago.
+    fn copy_from(seconds: i64, response: Lines) -> (TempDir, Cache) {
+        let (folder, cache) = cache_with(&get(URL, &[]), b"1", response);
+        let amended = cache.amend(&get(URL, &[]).key, |copy| {
+            let saved = OffsetDateTime::now_utc() - Duration::seconds(seconds);
+            copy.saved_at = saved.format(&Rfc3339).unwrap();
+            true
+        });
+        amended.unwrap();
+        (folder, cache)
+    }
+
+    const TEN_MINUTES: (&str, &str) = ("cache-control", "max-age=600");
+
+    #[test]
+    fn an_outdated_copy_waits_for_the_site() {
+        for (seconds, response, answers) in [
+            (500, &[SCRIPT, TEN_MINUTES] as Lines, true),
+            (700, &[SCRIPT, TEN_MINUTES], false),
+            (0, &[SCRIPT], false),
+        ] {
+            let (folder, cache) = copy_from(seconds, response);
+            let found = get_static(URL).find(&cache);
+            assert_eq!(found.is_some(), answers, "{seconds} {response:?}");
+            let found = get_static(URL).look_up(&cache);
+            assert_eq!(found.is_some_and(|found| !found.is_outdated), answers);
+            // As with `static_files_only = false`.
+            assert!(get(URL, &[]).find(&cache).is_some());
+            edit(&folder);
+            assert_eq!(get_static(URL).find(&cache).unwrap().body, b"edited");
+        }
+    }
+
+    #[test]
+    fn a_newer_file_replaces_an_outdated_copy() {
+        let save = |cache: &Cache, body: &[u8], response: Lines| {
+            let metadata = get_static(URL).keep(StatusCode::OK, &map(response));
+            get_static(URL).save(cache, body, metadata.unwrap());
+            get_static(URL).find(cache).map(|file| file.body)
+        };
+        const RESPONSE: Lines = &[SCRIPT, TEN_MINUTES];
+        let (_folder, cache) = copy_from(500, RESPONSE);
+        assert_eq!(save(&cache, b"2", RESPONSE).unwrap(), b"1");
+        let (folder, cache) = copy_from(700, RESPONSE);
+        assert_eq!(save(&cache, b"2", RESPONSE).unwrap(), b"2");
+        edit(&folder);
+        assert_eq!(save(&cache, b"3", RESPONSE).unwrap(), b"edited");
+        // The same one again is as good as new.
+        let (_folder, cache) = copy_from(700, RESPONSE);
+        assert_eq!(save(&cache, b"1", RESPONSE).unwrap(), b"1");
+        let (_folder, cache) = copy_from(700, &[SCRIPT]);
+        assert_eq!(save(&cache, b"1", &[SCRIPT]), None);
+    }
+
+    #[test]
+    fn a_site_can_confirm_a_copy() {
+        const EXPIRED: (&str, &str) = ("expires", "Thu, 24 Dec 2026 01:00:00 GMT");
+        const LATER: (&str, &str) = ("expires", "Fri, 31 Dec 9999 23:59:59 GMT");
+        let cases: &[(Lines, Lines, bool)] = &[
+            (&[SCRIPT, TEN_MINUTES], &[], true),
+            (&[SCRIPT, EXPIRED], &[], false),
+            (&[SCRIPT, EXPIRED], &[LATER], true),
+            (
+                &[SCRIPT, TEN_MINUTES],
+                &[("cache-control", "no-store")],
+                false,
+            ),
+            (&[SCRIPT], &[("cache-control", "public"), LATER], true),
+        ];
+        for (response, not_modified, answers) in cases {
+            let (folder, cache) = copy_from(700, response);
+            assert!(get_static(URL).find(&cache).is_none(), "{response:?}");
+            get_static(URL).confirm(&cache, &map(not_modified));
+            let found = get_static(URL).find(&cache);
+            assert_eq!(found.is_some(), *answers, "{response:?} {not_modified:?}");
+            assert!(!get(URL, &[]).find(&cache).unwrap().edited);
+            // The user can be quicker.
+            edit(&folder);
+            get_static(URL).confirm(&cache, &map(not_modified));
+            assert!(get_static(URL).find(&cache).unwrap().edited);
+        }
+    }
+
+    #[test]
+    fn only_a_newer_file_has_to_be_sent() {
+        const DAY: &str = "Tue, 15 Dec 2026 00:00:00 GMT";
+        let asked = |headers: Lines, response: Lines| {
+            let copy = get(URL, &[]).keep(StatusCode::OK, &map(response)).unwrap();
+            let mut headers = map(headers);
+            let asks = Request::ask_for_newer(&mut headers, &copy);
+            (asks, headers)
+        };
+        const VERSIONS: Lines = &[("etag", "W/\"1\""), ("last-modified", DAY)];
+        let (asks, headers) = asked(&[("accept", "*/*")], VERSIONS);
+        let expected = [
+            ("accept", "*/*"),
+            ("if-none-match", "W/\"1\""),
+            ("if-modified-since", DAY),
+        ];
+        assert_eq!((asks, headers), (true, map(&expected)));
+        assert_eq!(asked(&[], &[]), (false, map(&[])));
+        // The web view has a version of its own.
+        let own: Lines = &[("if-none-match", "\"2\"")];
+        assert_eq!(asked(own, VERSIONS), (false, map(own)));
+    }
+
     /// Those from an older version, or from before `static_files_only`.
     #[test]
     fn other_copies_only_come_back_edited() {
         for (response, answers) in [
-            (&[SCRIPT] as Lines, true),
+            (&[SCRIPT, TEN_MINUTES] as Lines, true),
             (&[SCRIPT, ("expires", "0")], false),
             (&[("content-type", "text/html")], false),
             (&[("content-type", "application/json")], false),

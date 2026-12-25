@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use percent_encoding::percent_decode_str;
@@ -361,6 +361,15 @@ pub enum WriteOutcome {
     KeptExisting,
 }
 
+/// Held while names are given to files and folders. A body never ends up next to
+/// the sidecar of another response, and a folder never where a body is about to
+/// be.
+static NAMING: Mutex<()> = Mutex::new(());
+
+fn naming() -> MutexGuard<'static, ()> {
+    NAMING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The folder with the files. Reading and writing block.
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -440,16 +449,11 @@ impl Cache {
         mut metadata: Metadata,
         refresh: bool,
     ) -> std::io::Result<WriteOutcome> {
-        /// Held while names are given to files and folders. A body never ends
-        /// up next to the sidecar of another response, and a folder never
-        /// where a body is about to be.
-        static NAMING: Mutex<()> = Mutex::new(());
-        let naming = || NAMING.lock().unwrap_or_else(PoisonError::into_inner);
         metadata.crc32 = Some(metadata.checksum(body));
         let checksum = metadata.crc32;
         let stays = |file: &Path| {
             let copy = untouched_copy(key, file);
-            !refresh || copy.is_none_or(|copy| copy.crc32 == checksum)
+            !refresh || copy.is_none_or(|(copy, _)| copy.crc32 == checksum)
         };
 
         let (name, folders) = key
@@ -486,6 +490,29 @@ impl Cache {
         body_file.persist(&target)?;
         Ok(WriteOutcome::Stored)
     }
+
+    /// Correct what the sidecar of an untouched copy says, if `change` returns
+    /// that it is worth it. The body stays as it is.
+    pub fn amend(
+        &self,
+        key: &CacheKey,
+        change: impl FnOnce(&mut Metadata) -> bool,
+    ) -> std::io::Result<()> {
+        let _naming = naming();
+        let Some(file) = find(&self.root, &key.names) else {
+            return Ok(());
+        };
+        let Some((mut metadata, body)) = untouched_copy(key, &file) else {
+            return Ok(());
+        };
+        if change(&mut metadata) {
+            metadata.crc32 = Some(metadata.checksum(&body));
+            let folder = file.parent().unwrap_or(&self.root);
+            temp_file_with(folder, &serde_json::to_vec_pretty(&metadata)?)?
+                .persist(sidecar_path(&file))?;
+        }
+        Ok(())
+    }
 }
 
 /// The body called `names` in `folder`, each with or without its marker.
@@ -505,14 +532,15 @@ fn find(folder: &Path, names: &[String]) -> Option<PathBuf> {
         })
 }
 
-/// What is known about `file`, if it is a copy for `key` that Pouch saved and
-/// nobody has changed. Copies without a checksum do not count: they come from
-/// version 2.1.4 or before, and the times of the files prove little.
-fn untouched_copy(key: &CacheKey, file: &Path) -> Option<Metadata> {
+/// What is known about `file`, and what is in it, if it is a copy for `key` that
+/// Pouch saved and nobody has changed. Copies without a checksum do not count:
+/// they come from version 2.1.4 or before, and the times of the files prove
+/// little.
+fn untouched_copy(key: &CacheKey, file: &Path) -> Option<(Metadata, Vec<u8>)> {
     let metadata = read_sidecar(file)?;
     let body = std::fs::read(file).ok()?;
     let is_untouched = metadata.crc32 == Some(metadata.checksum(&body));
-    (is_untouched && key.accepts(&metadata.original_url)).then_some(metadata)
+    (is_untouched && key.accepts(&metadata.original_url)).then_some((metadata, body))
 }
 
 /// `name` in `folder`, or with `marker` if something else `is_taken`.

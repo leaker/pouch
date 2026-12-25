@@ -116,7 +116,7 @@ Pouch writes a fully commented one on first launch and never changes it afterwar
 
 - `startup_urls` — the addresses to open at launch, a window for each. The windows share cookies and storage. You can leave out `https://` (`example.com`); a server on your computer or local network then opens with `http` (`localhost:3000`).
 - `window_dimensions` — `"inherit"` (default; restore last session's geometry), `"default"` (1280×960), `"maximized"`, `"fullscreen"`, or `{ width = 1600, height = 1000 }`.
-- `static_files_only` — whether Pouch stashes only static files: scripts, styles, images, fonts, sound and video. Default `true`: pages, data and whatever a site forbids to keep come from the site each time, so most sites work as in any other browser. With `false`, Pouch stashes pages and data as well, for you to edit. See [Replace served files](#replace-served-files-overrides).
+- `static_files_only` — whether Pouch stashes only static files: scripts, styles, images, fonts, sound and video. Default `true`: Pouch uses them for as long as the site allows and then asks it for a newer version; pages, data and whatever a site forbids to keep come from the site each time, so most sites work as in any other browser. With `false`, Pouch stashes pages and data as well, for you to edit, and everything stays as it was stashed. See [Replace served files](#replace-served-files-overrides).
 - `ignore_urls` — URL patterns Pouch passes through without caching. Useful for analytics endpoints, font CDNs, or anything you don't want sitting in `overrides/`. Four match modes:
   - `suffix` — host suffix including the apex (`{ suffix = "gstatic.com" }` matches both `gstatic.com` and `fonts.gstatic.com`).
   - `wildcard` — host glob; `*` matches one label and does not cross `.` (`{ wildcard = "*.google.com" }` matches `fonts.google.com` but not `google.com`).
@@ -212,7 +212,7 @@ A safer default than `@match *` is `@match https://*`, which skips `about:blank`
 
 ### Replace served files (overrides)
 
-When a page loads a script, a style sheet, an image, a font, a sound or a video for the first time, Pouch stashes it under `overrides/<host>/<path>`, with a small `.meta.json` sidecar holding the original headers. On the next load Pouch serves the file straight from disk — no network request.
+When a page loads a script, a style sheet, an image, a font, a sound or a video for the first time, Pouch stashes it under `overrides/<host>/<path>`, with a small `.meta.json` sidecar holding the original headers. On the next load Pouch serves the file straight from disk — no network request, for as long as the site says that the file can be used.
 
 ```
 overrides/
@@ -232,7 +232,11 @@ To customize a response, edit the file on disk and reload. To fall back to the l
 
 To customize a page itself, or data such as JSON, set `static_files_only = false` in `hook.conf.toml`, restart Pouch and open the page once. If the site allows it, the file is then in `overrides/`, too; if not, make it yourself. Pouch always uses the files that you have changed or added, so you can set it back to `true` afterwards.
 
-Pouch goes on using a stashed file, also when the site has a newer one. If a page looks out of date, press `Shift+Cmd+R` (Windows: `Ctrl+Shift+R`): Pouch gets everything again that the page loads while it opens, and replaces the files that you have not changed. Files that the page asks for later on stay, and so do those that version 2.1.3 or an older one stashed. To get new ones, delete them or the folder of the site. With `static_files_only = false`, this goes for pages and data, too; for those, Pouch also asks the site again when your cookies for it have changed, for example because you have signed in. Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
+Once the time for which the site lets a stashed file be used is over, or if the site names none, Pouch asks it whether there is a newer version. If so, it replaces the stashed file, unless you have changed that; your own files stay and answer without asking. On macOS, the stashed file also answers when the site cannot be reached. Files that version 2.1.3 or an older one stashed are not replaced, because Pouch cannot be sure that you have not changed them: the page gets the newer version, the file in `overrides/` stays. To get new ones there, too, delete them or the folder of the site.
+
+If a page looks out of date before that, press `Shift+Cmd+R` (Windows: `Ctrl+Shift+R`): Pouch gets everything again that the page loads while it opens, and replaces the files that you have not changed. With `static_files_only = false`, this is the only way to a newer version: Pouch goes on using what it has stashed, pages and data included. Only for those two, it also asks the site again when your cookies for it have changed, for example because you have signed in.
+
+Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
 
 Some things are never stashed: errors and redirects, answers to anything but `GET`, answers that the site does not want stored (`Cache-Control` with `private`, `no-store`, `no-cache` or `max-age=0`), streams, downloads, and files of more than 512 MB. With `static_files_only = true`, these are not stashed either:
 

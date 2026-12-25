@@ -59,14 +59,16 @@ window_dimensions = "inherit"
 # -----------------------------------------------------------------------------
 # static_files_only: whether Pouch saves only static files in overrides/.
 # -----------------------------------------------------------------------------
-# What Pouch has saved, it uses from then on instead of asking the site.
+# What Pouch has saved, it uses instead of asking the site.
 #
-# With true, that is scripts, styles, images, fonts, sound and video. Pages and
-# data such as JSON come from the site each time, and so does every file that
-# the site forbids to keep. Most sites then work as in any other browser.
+# With true, that is scripts, styles, images, fonts, sound and video, for as long
+# as the site says that they can be used. After that, Pouch asks the site whether
+# there is a newer version, and saves it. Pages and data such as JSON come from
+# the site each time, and so does every file that the site forbids to keep. Most
+# sites then work as in any other browser.
 #
 # With false, Pouch saves pages and data as well, if the site allows it, so that
-# you can edit them. They then stay as they were when Pouch saved them, which
+# you can edit them. Everything then stays as it was when Pouch saved it, which
 # many sites do not cope with. To edit a page, set this to false, open the page
 # once, and change its file. Afterwards you can go back to true.
 #

@@ -49,25 +49,56 @@ impl Proxy {
         renewal::complete(req.headers_mut());
         let url = req.uri().to_string();
         let request = policy::Request::new(req.method(), &url, req.headers());
+        let mut outdated = None;
         if let Some(request) = &request {
             let (cache, asked) = (self.cache.clone(), request.clone());
-            let answer = tokio::task::spawn_blocking(move || {
-                let file = asked.find(&cache)?;
-                Some(asked.answer(file))
+            let found = tokio::task::spawn_blocking(move || {
+                let found = asked.look_up(&cache)?;
+                Some(if found.is_outdated {
+                    Err((asked, found.file))
+                } else {
+                    Ok(asked.answer(found.file))
+                })
             });
-            if let Ok(Some(answer)) = answer.await {
-                if *LOG_HITS {
-                    info!(target: TRAFFIC, "[mitm] HIT {url}");
+            match found.await {
+                Ok(Some(Ok(answer))) => {
+                    if *LOG_HITS {
+                        info!(target: TRAFFIC, "[mitm] HIT {url}");
+                    }
+                    return answer.map(sites::full);
                 }
-                return answer.map(sites::full);
+                Ok(Some(Err(copy))) => outdated = Some(copy),
+                _ => {}
             }
         }
 
         let (uri, is_page) = (req.uri().clone(), policy::is_page(req.headers()));
+        let asks_for_newer = outdated.as_ref().is_some_and(|(_, copy)| {
+            policy::Request::ask_for_newer(req.headers_mut(), &copy.metadata)
+        });
         let sent = Instant::now();
-        let mut res = match self.sites.send(req.map(BodyExt::boxed_unsync)).await {
-            Ok(res) => res,
-            Err(e) => return failed(&uri, &e, is_page),
+        let res = self.sites.send(req.map(BodyExt::boxed_unsync)).await;
+        let mut res = match (res, outdated) {
+            (Ok(mut res), Some((request, copy)))
+                if asks_for_newer && res.status() == StatusCode::NOT_MODIFIED =>
+            {
+                let (cache, asked) = (self.cache.clone(), request.clone());
+                let mut answer = request.answer(copy);
+                for cookie in res.headers().get_all(header::SET_COOKIE) {
+                    answer
+                        .headers_mut()
+                        .append(header::SET_COOKIE, cookie.clone());
+                }
+                let headers = std::mem::take(res.headers_mut());
+                tokio::task::spawn_blocking(move || asked.confirm(&cache, &headers));
+                return answer.map(sites::full);
+            }
+            (Ok(res), _) => res,
+            (Err(e), Some((request, copy))) => {
+                warn!(target: "hook", "[mitm] no answer, so the copy has to do: {url}: {}", describe(&e));
+                return request.answer(copy).map(sites::full);
+            }
+            (Err(e), None) => return failed(&uri, &e, is_page),
         };
         if is_page && says_nothing(&res) {
             return unexplained(&uri, res.headers(), res.status());
