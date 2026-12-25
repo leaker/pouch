@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 
+use objc2::msg_send;
+use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2_app_kit::{NSPrintInfo, NSPrintOperation};
 use objc2_web_kit::WKWebView;
 use tauri::{AppHandle, Manager, WebviewWindow};
 use url::Url;
@@ -20,6 +23,7 @@ pub(crate) enum Action {
     Back,
     Forward,
     Zoom(Zoom),
+    Print,
 }
 
 #[derive(Clone, Copy)]
@@ -45,11 +49,39 @@ pub(crate) fn act(window: &WebviewWindow, action: Action) {
                 Action::Back => view.goBack_(sender),
                 Action::Forward => view.goForward_(sender),
                 Action::Zoom(zoom) => change_zoom(&app, view, zoom),
+                Action::Print => print(view, None),
             }
         }
     });
     if let Err(e) = result {
         tracing::warn!(target: "hook", "[browse] {}: {e}", window.label());
+    }
+}
+
+/// Show the print panel for the page in `view`, or for one `frame` of it.
+pub(crate) fn print(view: &WKWebView, frame: Option<&AnyObject>) {
+    // A page that asks again and again gets one panel at a time.
+    let Some(window) = view.window().filter(|w| w.attachedSheet().is_none()) else {
+        return;
+    };
+    let info = NSPrintInfo::sharedPrintInfo();
+    // SAFETY: both methods return a new print operation. The second one is not
+    // public; it takes the frame that WebKit has passed to its delegate.
+    unsafe {
+        let operation: Retained<NSPrintOperation> = match frame {
+            None => view.printOperationWithPrintInfo(&info),
+            Some(frame) => msg_send![view, _printOperationWithPrintInfo: &*info, forFrame: frame],
+        };
+        // Without a size, the view that prints the pages stays empty.
+        if let Some(pages) = operation.view() {
+            pages.setFrame(view.bounds());
+        }
+        operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
+            &window,
+            None,
+            None,
+            std::ptr::null_mut(),
+        );
     }
 }
 

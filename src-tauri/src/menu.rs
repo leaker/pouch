@@ -25,6 +25,7 @@ const RELOAD: &str = "pouch.page.reload";
 const RELOAD_FROM_ORIGIN: &str = "pouch.page.reload_from_origin";
 const BACK: &str = "pouch.page.back";
 const FORWARD: &str = "pouch.page.forward";
+const PRINT: &str = "pouch.page.print";
 const ACTUAL_SIZE: &str = "pouch.page.actual_size";
 const ZOOM_IN: &str = "pouch.page.zoom_in";
 const ZOOM_IN_TOO: &str = "pouch.page.zoom_in_too";
@@ -71,6 +72,8 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .item(&entry(NEW_WINDOW, "New Window", Some("Cmd+N"))?)
         .separator()
         .close_window()
+        .separator()
+        .item(&entry(PRINT, "Print…", Some("Cmd+P"))?)
         .build()?;
 
     let edit = SubmenuBuilder::new(app, "Edit")
@@ -173,6 +176,7 @@ pub(crate) fn choose(app: &AppHandle, event: MenuEvent) {
                 RELOAD_FROM_ORIGIN => Action::ReloadFromOrigin,
                 BACK => Action::Back,
                 FORWARD => Action::Forward,
+                PRINT => Action::Print,
                 ACTUAL_SIZE => Action::Zoom(Zoom::Reset),
                 ZOOM_IN | ZOOM_IN_TOO => Action::Zoom(Zoom::In),
                 ZOOM_OUT => Action::Zoom(Zoom::Out),

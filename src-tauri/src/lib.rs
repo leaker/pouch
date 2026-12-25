@@ -156,10 +156,13 @@ pub fn run() {
             // Pouch ends with its last window.
             #[cfg(target_os = "macos")]
             tauri::RunEvent::WindowEvent {
+                label,
                 event: tauri::WindowEvent::CloseRequested { api, .. },
                 ..
             } => {
-                if app.webview_windows().len() == 1 && !downloads::may_stop("Quit") {
+                let windows = app.webview_windows();
+                let page_agrees = windows.get(&label).is_none_or(webkit::may_close);
+                if !page_agrees || (windows.len() == 1 && !downloads::may_stop("Quit")) {
                     api.prevent_close();
                 }
             }

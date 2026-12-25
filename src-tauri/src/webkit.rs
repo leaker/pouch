@@ -13,6 +13,9 @@
 //! - **`window.close()` and `window.focus()`.** The same delegate ignores them.
 //!   A link that reuses a window, with `target="name"`, needs the second one,
 //!   or the page changes somewhere behind the window it was clicked in.
+//! - **Leaving a page and printing it.** Without the delegate, a page never gets
+//!   to ask whether to throw away what the user has entered, and
+//!   `window.print()` does nothing.
 //! - **`screenX` and `outerWidth`.** Without an answer from the delegate they
 //!   are 0, and a page that centres a login window over itself puts it in a
 //!   corner of the screen.
@@ -29,11 +32,13 @@
 //! needs none of this: WebView2 has its own dialogs, closes windows, and opens
 //! an unhandled drop in a new tab.
 
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::{mpsc, OnceLock};
 
 use block2::Block;
 use objc2::runtime::{AnyObject, Bool, Imp, Sel};
-use objc2::{class, sel, MainThreadOnly};
+use objc2::{class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::NSTextField;
 use objc2_foundation::{ns_string, NSError, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::{
@@ -42,7 +47,7 @@ use objc2_web_kit::{
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 
-use crate::{alert, challenge, downloads, failed_page, objc, titlebar, window};
+use crate::{alert, browse, challenge, downloads, failed_page, objc, titlebar, window};
 
 /// Set with the first window.
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -147,14 +152,26 @@ fn complete_ui_delegate(view: &WKWebView) {
             run_prompt as *const (),
             c"v@:@@@@@?",
         );
+        // The methods with an underscore are not in the public protocol; WebKit
+        // has no other way to ask for them.
+        objc::add_method(
+            class,
+            sel!(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:),
+            run_before_unload as *const (),
+            c"v@:@@@@?",
+        );
+        objc::add_method(
+            class,
+            sel!(_webView:printFrame:pdfFirstPageSize:completionHandler:),
+            print_frame as *const (),
+            c"v@:@@{CGSize=dd}@?",
+        );
         objc::add_method(
             class,
             sel!(webViewDidClose:),
             did_close as *const (),
             c"v@:@",
         );
-        // The methods with an underscore are not in the public protocol; WebKit
-        // has no other way to ask for them.
         objc::add_method(class, sel!(_focusWebView:), focus as *const (), c"v@:@");
         objc::add_method(
             class,
@@ -343,12 +360,76 @@ extern "C-unwind" fn run_prompt(
     });
 }
 
-/// The page called `window.close()`. WebKit asks only for windows a page may
-/// close: those a script opened, and those with nothing to go back to.
-extern "C-unwind" fn did_close(_: &AnyObject, _: Sel, view: &WKWebView) {
-    if let Some(window) = view.window() {
-        window.performClose(None);
+/// The page has something that the user would lose with it. WebKit asks only if
+/// the user has touched the page.
+extern "C-unwind" fn run_before_unload(
+    _: &AnyObject,
+    _: Sel,
+    view: &WKWebView,
+    _: &NSString,
+    _: &WKFrameInfo,
+    done: &Block<dyn Fn(Bool)>,
+) {
+    let done = done.copy();
+    let answer = move |leave| done.call((Bool::new(leave),));
+    let Some(window) = view.window() else {
+        return answer(true);
+    };
+    let alert = alert::new(
+        view.mtm(),
+        "Do you want to leave this page?",
+        "What you have entered may not be saved.",
+        &["Leave Page", "Stay on Page"],
+    );
+    alert::show_on(&alert, &window, answer);
+}
+
+/// The page called `window.print()`.
+extern "C-unwind" fn print_frame(
+    _: &AnyObject,
+    _: Sel,
+    view: &WKWebView,
+    frame: &AnyObject,
+    _: NSSize,
+    done: &Block<dyn Fn()>,
+) {
+    browse::print(view, Some(frame));
+    done.call(());
+}
+
+thread_local! {
+    /// Windows whose page has agreed to be closed.
+    static CLOSING: RefCell<HashSet<String>> = RefCell::default();
+}
+
+/// Whether `window` can close at once. If not, its page is asked first, and
+/// then [`did_close`] closes the window.
+pub(crate) fn may_close(window: &WebviewWindow) -> bool {
+    if CLOSING.with_borrow_mut(|windows| windows.remove(window.label())) {
+        return true;
     }
+    let (reply, answer) = mpsc::channel();
+    let asked = window.with_webview(move |webview| {
+        // SAFETY: `inner()` is this window's live WKWebView, and Tauri runs the
+        // closure on the main thread. The method exists since macOS 11, but is
+        // not public.
+        let at_once: bool = unsafe { msg_send![webview.inner().cast::<WKWebView>(), _tryClose] };
+        let _ = reply.send(at_once);
+    });
+    // On the main thread, the closure has already run.
+    asked.is_err() || answer.try_recv().unwrap_or(true)
+}
+
+/// The page called `window.close()`, or has nothing against its window being
+/// closed. WebKit asks only for windows a page may close: those a script opened,
+/// and those with nothing to go back to.
+extern "C-unwind" fn did_close(_: &AnyObject, _: Sel, view: &WKWebView) {
+    let window = APP.get().and_then(|app| window::of(app, view));
+    let Some((window, ns_window)) = window.zip(view.window()) else {
+        return;
+    };
+    CLOSING.with_borrow_mut(|windows| windows.insert(window.label().to_owned()));
+    ns_window.performClose(None);
 }
 
 /// A page wants a window it opened in front. WebKit asks only when that page

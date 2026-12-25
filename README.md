@@ -86,6 +86,7 @@ Press **F12** any time to open DevTools. On macOS, three buttons on the right of
 | Read `hook.conf.toml` again (restarts Pouch) | `Option+Cmd+R` | quit and start again |
 | Back, forward | `Cmd+[`, `Cmd+]` | `Alt+Left`, `Alt+Right` |
 | Zoom in, zoom out, actual size | `Cmd++`, `Cmd+-`, `Cmd+0` | `Ctrl++`, `Ctrl+-`, `Ctrl+0` |
+| Print | `Cmd+P` | `Ctrl+P` |
 | DevTools | `F12` | `F12` |
 | Reveal the Pouch folder | `Shift+Cmd+O` | – |
 
