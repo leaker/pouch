@@ -45,6 +45,8 @@ mod updater;
 mod util;
 #[cfg(target_os = "macos")]
 mod webkit;
+#[cfg(target_os = "windows")]
+mod webview2;
 mod window;
 
 use tauri::{AppHandle, Manager};

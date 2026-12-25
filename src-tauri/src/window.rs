@@ -90,6 +90,7 @@ pub(crate) fn open(app: &AppHandle, url: Url) -> tauri::Result<WebviewWindow> {
     #[cfg(target_os = "windows")]
     {
         crate::hook::platform::intercept_requests(&window);
+        crate::webview2::close_with_page(&window);
         window.navigate(url)?;
     }
     geometry::remember(&window);
@@ -144,12 +145,14 @@ fn open_for_page(app: &AppHandle, url: Url, features: NewWindowFeatures) -> NewW
     add_macos_parts(&window, loading);
     #[cfg(target_os = "windows")]
     {
+        crate::webview2::close_with_page(&window);
         // WebView2 wants the handler added after it has been given the window.
         // That happens on this thread once this function has returned; from
         // another thread, the handler has to queue up behind it.
         let window = window.clone();
         tauri::async_runtime::spawn(async move {
             crate::hook::platform::intercept_requests(&window);
+            crate::webview2::fit_popup(&window);
         });
     }
     if !is_popup {
