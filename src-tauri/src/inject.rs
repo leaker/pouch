@@ -59,7 +59,7 @@ const RUNNER: &str = r#"(function (name, everywhere, globs, expressions, run) {
       else {
         if (star < 0) return false;
         c = text[taken];
-        if (star < site && (c === ':' || c === '/' || c === '?' || c === '#')) return false;
+        if (star < site && (c === ':' || c === '/' || c === '?' || c === '#' || c === '@')) return false;
         g = star + 1; t = ++taken;
       }
     }
@@ -264,6 +264,7 @@ fn script(place: &str, text: &str) -> Result<String, Unused> {
 /// - `https://*.example.com/` is `example.com` and all hosts below it.
 /// - `<all_urls>` is every address that has a protocol.
 /// - `https://example.com` is the whole site.
+/// - A host without a port is that host with any port.
 /// - `example.com` and `*.example.com` are the same with any protocol.
 ///
 /// Otherwise `https://other.example/?://www.example.com/` would get the scripts
@@ -285,18 +286,23 @@ fn globs(rule: &str) -> Vec<(String, usize)> {
     };
     let whole_site = !rest.contains('/') && !rest.ends_with('*');
     let rest = &format!("{rest}{}", if whole_site { "/*" } else { "" });
-    match rest
-        .strip_prefix("*.")
-        .and_then(|rest| rest.split_once('/'))
-    {
-        Some((domain, path)) => ["*.", ""]
-            .map(|below| {
-                let site = format!("{protocol}://{below}{domain}");
-                (format!("{site}/{path}"), length(&site))
-            })
-            .into(),
-        None => vec![(format!("{protocol}://{rest}"), length(protocol))],
+    let Some((host, path)) = rest.split_once('/') else {
+        return vec![(format!("{protocol}://{rest}"), length(protocol))];
+    };
+    // `[::1]` has colons of its own.
+    let has_port = host.rsplit(']').next().is_some_and(|end| end.contains(':'));
+    let domain = host.strip_prefix("*.");
+    let mut globs = Vec::new();
+    for host in [host].into_iter().chain(domain) {
+        let site = format!("{protocol}://{host}");
+        let named = if domain.is_some() { &site } else { protocol };
+        globs.push((format!("{site}/{path}"), length(named)));
+        if !has_port && !host.ends_with('*') {
+            let site = format!("{site}:*");
+            globs.push((format!("{site}/{path}"), length(&site)));
+        }
     }
+    globs
 }
 
 /// What the comment lines from `==UserScript==` to `==/UserScript==` say.
@@ -520,6 +526,7 @@ mod tests {
                     "https://other.example/?://example.com/",
                     "about:blank#://a.example.com/",
                     "https://user:.example.com/",
+                    "https://example.com:x@other.example/",
                 ],
             ),
             (
@@ -550,6 +557,32 @@ mod tests {
                 "*://*.example.com",
                 &["https://example.com/", "http://a.example.com/b"],
                 &["https://example.com.other.example/"],
+            ),
+            (
+                "http://localhost/a*",
+                &["http://localhost/a", "http://localhost:3000/ab"],
+                &[
+                    "http://localhost:3000/b",
+                    "http://localhost.other.example/a",
+                    "http://localhost:x@other.example/a",
+                    "http://localhost:3000@other.example/a",
+                    "http://localhost:3000?/a",
+                ],
+            ),
+            (
+                "http://localhost:3000/*",
+                &["http://localhost:3000/"],
+                &["http://localhost/", "http://localhost:4000/"],
+            ),
+            (
+                "http://[::1]/",
+                &["http://[::1]/", "http://[::1]:3000/"],
+                &["http://[::1:2]/"],
+            ),
+            (
+                "http://[::1]:3000/",
+                &["http://[::1]:3000/"],
+                &["http://[::1]/", "http://[::1]:4000/"],
             ),
             (
                 "localhost:3000",
@@ -658,7 +691,8 @@ mod tests {
         let script = script("my site/it's.js", &text).expect("a script");
         let lines: Vec<&str> = script.lines().collect();
         assert!(lines[0].ends_with(
-            "(\"my site/it's.js\", false, [[\"https://example.com/*\",5]], [], \
+            "(\"my site/it's.js\", false, \
+             [[\"https://example.com/*\",5],[\"https://example.com:*/*\",21]], [], \
              function () {//# sourceURL=inject/my_site/it_s.js"
         ));
         let rest = [
