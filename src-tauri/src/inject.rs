@@ -233,11 +233,13 @@ fn find_files(folder: &Path, files: &mut Vec<PathBuf>, skip: &mut impl FnMut(&Pa
             } else {
                 find_files(&path, files, skip);
             }
-        } else if path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("js"))
-        {
-            files.push(path);
+        } else if let Some(extension) = path.extension() {
+            if extension.eq_ignore_ascii_case("js") {
+                files.push(path);
+            } else if extension.eq_ignore_ascii_case("css") {
+                // Some similar tools take style sheets.
+                skip(&path, "Pouch only runs .js files".into());
+            }
         }
     }
 }
@@ -503,6 +505,16 @@ mod tests {
             ..Scripts::default()
         };
         assert_eq!(scripts.mistakes(), ["notes.js: it is empty"]);
+    }
+
+    #[test]
+    fn a_style_sheet_is_a_mistake_but_not_other_files() {
+        let folder = tempfile::TempDir::new().unwrap();
+        for name in ["dark.CSS", "notes.txt", "data.json", "script"] {
+            std::fs::write(folder.path().join(name), "x").unwrap();
+        }
+        let expected = ["dark.CSS: Pouch only runs .js files"];
+        assert_eq!(scan(folder.path()).mistakes(), expected);
     }
 
     /// The addresses at which a file with this `@match` line runs, found out by
