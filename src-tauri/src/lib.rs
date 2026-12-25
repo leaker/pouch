@@ -337,19 +337,10 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             app.manage(cache);
 
-            // 2. Scan inject/ rules. Editing files under inject/ at
-            //    runtime is picked up on the next Cmd+R via a clean
-            //    `app.restart()` (see [`reload_from_config`] doc /
-            //    README §2.5).
-            let rules = inject::scan_inject_dir();
-            let dispatcher = inject::build_dispatcher_js(&rules);
-            tracing::info!(
-                target: "hook",
-                "[startup] inject rules = {} (dispatcher {} attached)",
-                rules.len(),
-                if dispatcher.is_some() { "WILL be" } else { "will NOT be" },
-            );
-            app.manage(window::Settings::new(&cfg, dispatcher));
+            // 2. The user's own scripts.
+            let scripts = inject::load();
+            tracing::info!(target: "hook", "[startup] {} script(s) from inject/", scripts.len());
+            app.manage(window::Settings::new(&cfg, scripts));
             app.manage(geometry::Memory::load());
 
             // 3. Open a window for every address in the config file.

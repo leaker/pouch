@@ -16,9 +16,7 @@
  *   - data export / Tampermonkey-style page enhancements
  *
  * How to disable / remove injection (pick the granularity you need):
- *   1. No injection at all → delete the entire `inject/` directory. Startup
- *      logs will print `inject rules = 0 (dispatcher will NOT be attached)`
- *      and there is zero runtime overhead.
+ *   1. No injection at all → delete everything in the `inject/` directory.
  *   2. Drop just this banner → delete this file.
  *   3. Disable temporarily without deleting → comment out every `@match` line.
  *      A file with no `@match` will warn and be skipped at startup; other
@@ -35,8 +33,8 @@
  *     either runs immediately or waits for DOMContentLoaded.
  *   - SPA route changes do NOT re-run this script. Hook the history API
  *     yourself if you need to react to client-side navigation.
- *   - Each rule is wrapped in its own try/catch by the dispatcher, so one
- *     script throwing does not break any others.
+ *   - Each script stands for itself: an error in one, even a typo, does not
+ *     stop the others.
  *
  * Recommendation: wrap your own scripts in an IIFE (as below) to avoid
  * polluting the target page's global namespace.

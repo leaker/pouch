@@ -10,9 +10,7 @@
  * your own script at any time.
  *
  * How to disable / remove injection (pick the granularity you need):
- *   1. No injection at all → delete the entire `inject/` directory. Startup
- *      logs will print `inject rules = 0 (dispatcher will NOT be attached)`
- *      and there is zero runtime overhead.
+ *   1. No injection at all → delete everything in the `inject/` directory.
  *   2. Drop just this rule → delete this .js file.
  *   3. Disable temporarily without deleting → comment out every `@match` line.
  *      A file with no `@match` will warn and be skipped at startup; other
@@ -35,14 +33,14 @@
  *     behaviour as Tampermonkey's `@run-at document-start`).
  *   - SPA route changes do NOT re-run this script. Hook the history API
  *     yourself if you need to react to client-side navigation.
- *   - Each rule is wrapped in its own try/catch by the dispatcher, so one
- *     script throwing does not break any others.
+ *   - Each script stands for itself: an error in one, even a typo, does not
+ *     stop the others.
  *
  * Recommendations for your own scripts:
  *   - Wrap in an IIFE (as below) to avoid polluting the target page's global
  *     namespace.
- *   - The dispatcher already runs each rule in its own function scope, so the
- *     IIFE is not strictly required, but it is still good practice.
+ *   - Pouch already runs each script in its own function scope, so the IIFE is
+ *     not strictly required, but it is still good practice.
  * ---------------------------------------------------------------------------*/
 
 (function() {

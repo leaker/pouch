@@ -53,17 +53,17 @@ pub(crate) struct Settings {
     dimensions: WindowDimensions,
     /// Whether pages may use service workers.
     service_workers: bool,
-    /// The `inject/` rules as one script; `None` without rules.
-    inject_script: Option<String>,
+    /// The user's own scripts; see [`crate::inject`].
+    scripts: Vec<String>,
     popups: Mutex<PopupLimiter>,
 }
 
 impl Settings {
-    pub(crate) fn new(config: &Config, inject_script: Option<String>) -> Self {
+    pub(crate) fn new(config: &Config, scripts: Vec<String>) -> Self {
         Self {
             dimensions: config.window_dimensions,
             service_workers: config.service_workers,
-            inject_script,
+            scripts,
             popups: Mutex::default(),
         }
     }
@@ -187,7 +187,7 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
     if !settings.service_workers {
         builder = builder.initialization_script_for_all_frames(NO_SERVICE_WORKERS);
     }
-    if let Some(script) = &settings.inject_script {
+    for script in &settings.scripts {
         builder = builder.initialization_script_for_all_frames(script);
     }
     builder
