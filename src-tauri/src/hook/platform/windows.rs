@@ -45,24 +45,36 @@ use windows::Win32::System::Com::IStream;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use crate::cache_store::Cache;
-use crate::hook::policy;
+use crate::hook::{self, policy};
 
 /// Answer `window`'s requests from `overrides/` where possible, and save what
-/// it loads. A window without the handlers still works, so a failure is logged
-/// and no more.
+/// it loads. A window without the handlers still shows pages, so a failure is
+/// not the end.
 pub(crate) fn intercept_requests(window: &WebviewWindow) {
     let app = window.app_handle().clone();
-    let label = window.label().to_owned();
+    let (told, label) = (app.clone(), window.label().to_owned());
     let dispatched = window.with_webview(move |webview| {
         // SAFETY: Tauri runs the closure on the UI thread, with the window's
         // live web view.
         match unsafe { add_handlers(&webview, app) } {
             Ok(()) => debug!(target: "hook", "{label}: requests are intercepted"),
-            Err(e) => error!(target: "hook", "{label}: requests are NOT intercepted: {e}"),
+            Err(e) => tell_disconnected(&told, &label, &e.to_string()),
         }
     });
     if let Err(e) = dispatched {
-        error!(target: "hook", "{}: requests are NOT intercepted: {e}", window.label());
+        tell_disconnected(window.app_handle(), window.label(), &e.to_string());
+    }
+}
+
+/// Tell the user once: it is probably the same for every window.
+fn tell_disconnected(app: &AppHandle, label: &str, error: &str) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    error!(target: "hook", "{label}: requests are NOT intercepted: {error}");
+    if !TOLD.swap(true, Ordering::Relaxed) {
+        let (app, error) = (app.clone(), error.to_owned());
+        tauri::async_runtime::spawn(async move {
+            hook::tell_disconnected(&app, &error).await;
+        });
     }
 }
 

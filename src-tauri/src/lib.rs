@@ -94,12 +94,14 @@ pub fn run() {
             // The proxy that the web views go through. A window learns its
             // address when it is built.
             #[cfg(target_os = "macos")]
-            {
-                if let Err(e) = mitm::start(cache) {
+            let no_proxy = {
+                let error = mitm::start(cache).err().map(|e| e.to_string());
+                if let Some(e) = &error {
                     tracing::error!(target: "hook", "[mitm] start failed: {e}");
                 }
                 mitm::empty_outdated_web_view_cache();
-            }
+                error
+            };
 
             #[cfg(target_os = "windows")]
             app.manage(cache);
@@ -129,6 +131,10 @@ pub fn run() {
             }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                #[cfg(target_os = "macos")]
+                if let Some(e) = no_proxy {
+                    hook::tell_disconnected(&handle, &e).await;
+                }
                 if let Some(mistakes) = mistakes {
                     show_mistakes(&handle, &mistakes).await;
                 }
