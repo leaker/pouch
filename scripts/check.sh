@@ -66,12 +66,13 @@ DOCKERFILE
 }
 
 # Runs one Windows executable for `windows-test`. The repository is mounted at its own
-# path, so paths baked in at compile time stay valid.
+# path, so paths baked in at compile time stay valid. Without a UTF-8 locale
+# Wine cannot create files with names that are not ASCII.
 wine() {
     local repo
     repo="$(cd .. && pwd)"
     docker run --rm --network none --volume "$repo:$repo:ro" --workdir /tmp \
-        --env WINEDEBUG=-all "$WINE_IMAGE" wine "$@"
+        --env WINEDEBUG=-all --env LANG=C.UTF-8 "$WINE_IMAGE" wine "$@"
 }
 
 repo() {
