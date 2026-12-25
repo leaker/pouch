@@ -308,13 +308,25 @@ pub struct Metadata {
     /// with checksums of the values they had. `null` means "not sent".
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub vary: BTreeMap<String, Option<u32>>,
-    /// Checksum of the body as Pouch saved it, which is how an edited file is
-    /// told from an untouched one. [`Cache::write`] fills it in.
+    /// Checksum of the body and the headers as Pouch saved them, which is how
+    /// an edited file is told from an untouched one. [`Cache::write`] fills it
+    /// in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
 }
 
 impl Metadata {
+    /// Of `body` and of what the user can change here about the response.
+    fn checksum(&self, body: &[u8]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(body);
+        hasher.update(self.content_type.as_deref().unwrap_or_default().as_bytes());
+        for (name, value) in &self.forwarded_headers {
+            hasher.update(format!("\n{name}:{value}").as_bytes());
+        }
+        hasher.finalize()
+    }
+
     /// The first value among [`Self::forwarded_headers`].
     pub fn header(&self, name: &str) -> Option<&str> {
         self.forwarded_headers
@@ -453,7 +465,7 @@ impl Cache {
             std::fs::create_dir_all(&folder)?;
             folder
         };
-        metadata.crc32 = Some(crc32fast::hash(body));
+        metadata.crc32 = Some(metadata.checksum(body));
         let sidecar_file = temp_file_with(&folder, &serde_json::to_vec_pretty(&metadata)?)?;
         let body_file = temp_file_with(&folder, body)?;
 
@@ -499,7 +511,9 @@ fn free(folder: &Path, name: &str, marker: &str, is_taken: fn(&Path) -> bool) ->
 impl Stored {
     fn new(body: Vec<u8>, metadata: Metadata, path: &Path) -> Self {
         let edited = match metadata.crc32 {
-            Some(saved) => crc32fast::hash(&body) != saved,
+            Some(saved) => metadata.checksum(&body) != saved,
+            // Pouch always writes the time, so the user made this sidecar.
+            None if metadata.saved_at.is_empty() => true,
             None => modified_apart(path, &sidecar_path(path)),
         };
         Self {
@@ -877,7 +891,7 @@ mod tests {
         let outcome = cache(&root).write(&key(url), b"{}", meta.clone()).unwrap();
 
         assert_eq!(outcome, WriteOutcome::Stored);
-        meta.crc32 = Some(0xA3A6_BF43);
+        meta.crc32 = Some(0xFAA4_8C6F);
         assert_eq!(
             read(&root, url),
             Some(Stored {
@@ -1114,6 +1128,18 @@ mod tests {
         assert!(!edited());
         std::fs::write(&file, b"let speed = 9;").unwrap();
         touch(&file, now);
+        assert!(edited());
+
+        // A header that the user changes counts, too.
+        std::fs::write(&file, b"let speed = 1;").unwrap();
+        assert!(!edited());
+        let saved = std::fs::read(&sidecar).unwrap();
+        let mut metadata: Metadata = serde_json::from_slice(&saved).unwrap();
+        metadata.content_type = Some("text/css".into());
+        std::fs::write(&sidecar, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        assert!(edited());
+        // So does a sidecar that the user wrote, whenever that was.
+        std::fs::write(&sidecar, r#"{"forwarded_headers": [["X-Mine", "1"]]}"#).unwrap();
         assert!(edited());
 
         // Up to 2.1.4 there was none, so the times have to do.
