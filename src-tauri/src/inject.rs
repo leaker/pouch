@@ -51,12 +51,16 @@ const RUNNER: &str = r#"(function (name, everywhere, globs, expressions, run) {
   'use strict';
   var Expression = RegExp, exec = Expression.prototype.exec, apply = Reflect.apply;
   function fits(glob, site, text) {
-    var g = 0, t = 0, star = -1, taken = 0;
+    var g = 0, t = 0, star = -1, taken = 0, c;
     while (t < text.length) {
       if (g < glob.length && glob[g] === '*') { star = g++; taken = t; }
       else if (g < glob.length && glob[g] === text[t]) { g++; t++; }
-      else if (star >= 0 && (star >= site || text[taken] !== '/')) { g = star + 1; t = ++taken; }
-      else return false;
+      else {
+        if (star < 0) return false;
+        c = text[taken];
+        if (star < site && (c === ':' || c === '/' || c === '?' || c === '#')) return false;
+        g = star + 1; t = ++taken;
+      }
     }
     while (g < glob.length && glob[g] === '*') g++;
     return g === glob.length;
@@ -197,13 +201,15 @@ fn script(place: &str, text: &str) -> Result<String, String> {
 
 /// What [`RUNNER`] compares an address with, for a `@match` line without
 /// `regex:`. The number says how many characters at the start name the site. A
-/// `*` among them does not go past a `/`, any other `*` stands for anything.
+/// `*` among them stands for a part of the protocol or of the host name, any
+/// other `*` for anything.
 ///
 /// - `*://` is any protocol.
 /// - `https://*.example.com/` is `example.com` and all hosts below it.
 ///
 /// Otherwise `https://other.example/?://www.example.com/` would get the scripts
-/// for `*://www.example.com/*`.
+/// for `*://www.example.com/*`, and so would a frame of that site with
+/// `about:blank#://www.example.com/`.
 fn globs(rule: &str) -> Vec<(String, usize)> {
     // JavaScript counts in UTF-16.
     let length = |text: &str| text.encode_utf16().count();
@@ -413,6 +419,8 @@ mod tests {
                 &[
                     "https://other.example/https://a.example.com/",
                     "https://other.example/?://example.com/",
+                    "about:blank#://a.example.com/",
+                    "https://user:.example.com/",
                 ],
             ),
             (
@@ -421,7 +429,13 @@ mod tests {
                     "https://www.example.com/abc",
                     "http://www.example.com/a/b/c",
                 ],
-                &["https://other.example/?://www.example.com/abc"],
+                &[
+                    "https://other.example/?://www.example.com/abc",
+                    "about:blank?://www.example.com/abc",
+                    "about:blank#x://www.example.com/abc",
+                    "data:,x://www.example.com/abc",
+                    "blob:https://www.example.com/abc",
+                ],
             ),
             (
                 "https://*/a",
