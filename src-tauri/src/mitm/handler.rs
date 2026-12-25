@@ -2,15 +2,20 @@
 //! `overrides/` answers, or the site does and a copy is saved. The rules for
 //! that are in [`policy`].
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body_util::BodyExt;
-use hudsucker::{Body, HttpContext, HttpHandler, RequestOrResponse};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
-use super::is_learned_passthrough;
+use super::copy::{self, Copied};
+use super::learned;
+use super::proxy::{describe, Proxy};
+use super::sites::{self, Answer, Body};
 use crate::cache_store::{Cache, Metadata};
 use crate::hook::policy;
 
@@ -28,125 +33,126 @@ static SLOW: LazyLock<Duration> = LazyLock::new(|| {
     Duration::from_millis(milliseconds.unwrap_or(1000))
 });
 
-/// hudsucker clones it for every request, and passes the request and then its
-/// response to the same clone.
-#[derive(Clone)]
-pub struct PouchHandler {
-    cache: Cache,
-    /// The request that the site is answering, if Pouch has a say in it.
-    sent: Option<Sent>,
-}
+/// Unpacking and writing files is hard work, and some pages load hundreds.
+static SAVING: Semaphore = Semaphore::const_new(4);
 
-#[derive(Clone)]
-struct Sent {
-    request: policy::Request,
-    url: String,
-    at: Instant,
-}
-
-impl PouchHandler {
-    pub fn new(cache: Cache) -> Self {
-        Self { cache, sent: None }
-    }
-}
-
-impl HttpHandler for PouchHandler {
-    /// `false` passes the connection on as it is. Sites that insist on their
-    /// own certificate need that; see [`super::LearnerLayer`].
-    async fn should_intercept_connect(&mut self, _: &HttpContext, req: &Request<Body>) -> bool {
-        let Some(host) = req.uri().authority() else {
-            return true;
-        };
-        let passed_on = is_learned_passthrough(host.as_str());
-        if passed_on {
-            debug!(target: "hook", "[mitm] not intercepted: {host}");
+impl Proxy {
+    pub(super) async fn answer(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
+        if req.headers().contains_key(header::UPGRADE) {
+            return self.open_socket(req).await;
         }
-        !passed_on
-    }
-
-    async fn handle_request(&mut self, _: &HttpContext, req: Request<Body>) -> RequestOrResponse {
         let url = req.uri().to_string();
-        let Some(request) = policy::Request::new(req.method(), &url, req.headers()) else {
-            return req.into();
-        };
-        let (cache, asked) = (self.cache.clone(), request.clone());
-        let answer = tokio::task::spawn_blocking(move || {
-            let file = asked.find(&cache)?;
-            Some(asked.answer(file))
-        });
-        if let Ok(Some(answer)) = answer.await {
-            if *LOG_HITS {
-                info!(target: "hook", "[mitm] HIT {url}");
+        let request = policy::Request::new(req.method(), &url, req.headers());
+        if let Some(request) = &request {
+            let (cache, asked) = (self.cache.clone(), request.clone());
+            let answer = tokio::task::spawn_blocking(move || {
+                let file = asked.find(&cache)?;
+                Some(asked.answer(file))
+            });
+            if let Ok(Some(answer)) = answer.await {
+                if *LOG_HITS {
+                    info!(target: "hook", "[mitm] HIT {url}");
+                }
+                return answer.map(sites::full);
             }
-            return answer.map(Body::from).into();
         }
-        self.sent = Some(Sent {
-            request,
-            url,
-            at: Instant::now(),
-        });
-        req.into()
-    }
 
-    async fn handle_response(
-        &mut self,
-        _: &HttpContext,
-        mut res: Response<Body>,
-    ) -> Response<Body> {
-        let Some(Sent { request, url, at }) = self.sent.take() else {
-            return res;
+        let sent = Instant::now();
+        let site = req.uri().authority().map(ToString::to_string);
+        let mut res = match self.sites.send(req.map(BodyExt::boxed_unsync)).await {
+            Ok(res) => res,
+            Err(e) => return failed(&url, site, &e),
         };
-        if at.elapsed() > *SLOW {
-            warn!(target: "hook", "[mitm] {} ms until the answer from {url}", at.elapsed().as_millis());
+        if sent.elapsed() > *SLOW {
+            warn!(target: "hook", "[mitm] {} ms until the answer from {url}", sent.elapsed().as_millis());
         }
+        let Some(request) = request else {
+            return res.map(BodyExt::boxed_unsync);
+        };
         let kept = request.keep(res.status(), res.headers());
         ask_again_next_time(res.headers_mut(), kept.is_ok());
         match kept {
-            Ok(metadata) => self.save(res, request, metadata).await,
+            Ok(metadata) => save_a_copy(res, self.cache.clone(), request, metadata),
             Err(reason) => {
                 debug!(target: "hook", "not saved ({reason}): {url}");
-                res
+                res.map(BodyExt::boxed_unsync)
             }
         }
     }
-}
 
-impl PouchHandler {
-    /// Save a copy of the response, which itself goes on unchanged.
-    async fn save(
-        &self,
-        res: Response<Body>,
-        request: policy::Request,
-        metadata: Metadata,
-    ) -> Response<Body> {
-        let (parts, body) = res.into_parts();
-        let body = match body.collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(e) => {
-                warn!(target: "hook", "[mitm] broke off ({e}): {}", metadata.original_url);
-                let mut gateway_error = Response::new(Body::empty());
-                *gateway_error.status_mut() = StatusCode::BAD_GATEWAY;
-                return gateway_error;
-            }
+    /// Connect a WebSocket to its site. From then on Pouch only passes on the
+    /// bytes, so it does not matter what the two ends agree on.
+    async fn open_socket(&self, mut req: Request<Incoming>) -> Response<Body> {
+        let url = req.uri().to_string();
+        let site = req.uri().authority().map(ToString::to_string);
+        let page_end = hyper::upgrade::on(&mut req);
+        let mut res = match self.sites.open_socket(req.map(BodyExt::boxed_unsync)).await {
+            Ok(res) => res,
+            Err(e) => return failed(&url, site, &e),
         };
-        let copy = Response::from_parts(parts.clone(), Body::from(body.clone()));
-        match decoded(copy).await {
-            Ok(copy) => {
-                let cache = self.cache.clone();
-                tokio::task::spawn_blocking(move || request.save(&cache, &copy, metadata));
-            }
-            Err(e) => {
-                warn!(target: "hook", "not saved (cannot decode, {e}): {}", metadata.original_url);
-            }
+        if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let site_end = hyper::upgrade::on(&mut res);
+            tokio::spawn(async move {
+                let (page, site) = match tokio::try_join!(page_end, site_end) {
+                    Ok(ends) => ends,
+                    Err(e) => {
+                        debug!(target: "hook", "[mitm] no WebSocket to {url}: {e}");
+                        return;
+                    }
+                };
+                let (mut page, mut site) = (TokioIo::new(page), TokioIo::new(site));
+                if let Err(e) = tokio::io::copy_bidirectional(&mut page, &mut site).await {
+                    debug!(target: "hook", "[mitm] lost the WebSocket to {url}: {e}");
+                }
+            });
         }
-        Response::from_parts(parts, Body::from(body))
+        res.map(BodyExt::boxed_unsync)
     }
 }
 
-/// The body without its `Content-Encoding`.
-async fn decoded(res: Response<Body>) -> Result<hudsucker::hyper::body::Bytes, hudsucker::Error> {
-    let body = hudsucker::decode_response(res)?.into_body();
-    Ok(body.collect().await?.to_bytes())
+fn failed(
+    url: &str,
+    site: Option<String>,
+    error: &hyper_util::client::legacy::Error,
+) -> Response<Body> {
+    warn!(target: "hook", "[mitm] no answer from {url}: {}", describe(error));
+    if let Some(site) = site {
+        learned::consider(&site, error);
+    }
+    let mut response = Response::new(sites::empty());
+    *response.status_mut() = StatusCode::BAD_GATEWAY;
+    response
+}
+
+/// Pass a response on as it comes in, and save it once it is complete.
+fn save_a_copy(
+    res: Response<Answer>,
+    cache: Cache,
+    request: policy::Request,
+    metadata: Metadata,
+) -> Response<Body> {
+    let encoding = copy::encoding(res.headers());
+    let done = move |copy: Result<Vec<u8>, &'static str>| match copy {
+        Ok(body) => {
+            tokio::spawn(async move {
+                let _turn = SAVING.acquire().await;
+                let saving = tokio::task::spawn_blocking(move || {
+                    match copy::unpack(body, &encoding, policy::MAX_BODY) {
+                        Ok(file) => request.save(&cache, &file, metadata),
+                        Err(e) => {
+                            let url = &metadata.original_url;
+                            warn!(target: "hook", "not saved (cannot unpack {encoding}, {e}): {url}");
+                        }
+                    }
+                });
+                let _ = saving.await;
+            });
+        }
+        Err(reason) => {
+            debug!(target: "hook", "not saved ({reason}): {}", metadata.original_url);
+        }
+    };
+    res.map(|body| Copied::new(body, done).boxed_unsync())
 }
 
 /// Have WebKit ask each time instead of using its own cache.

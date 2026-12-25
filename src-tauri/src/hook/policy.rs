@@ -306,7 +306,7 @@ pub fn has_directive(headers: &HeaderMap, wanted: &str) -> bool {
 }
 
 /// The comma-separated values of a header in lower case, from all its lines.
-fn tokens(headers: &HeaderMap, name: impl AsHeaderName) -> impl Iterator<Item = String> + '_ {
+pub fn tokens(headers: &HeaderMap, name: impl AsHeaderName) -> impl Iterator<Item = String> + '_ {
     headers
         .get_all(name)
         .into_iter()

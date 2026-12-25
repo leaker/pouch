@@ -1,45 +1,110 @@
-//! Persistent root CA used by hudsucker to mint per-host leaf certs on the
-//! fly. Stored at `~/Library/Application Support/Pouch/ca/pouch-ca.{pem,key}`
-//! so the user can install it into the macOS System keychain once and have it
-//! trusted by every subsequent Pouch launch.
+//! The certificates of the proxy: a root that the user trusts once, stored at
+//! `~/Library/Application Support/Pouch/ca/pouch-ca.{pem,key}`, and one for
+//! every site that a web view connects to, made on the fly.
 //!
-//! ECDSA P-256 / SHA-256 — small, fast, universally accepted. CA validity is
-//! 10 years from generation (much longer than the leaf certs hudsucker mints
-//! on the fly, which carry their own short validity).
+//! ECDSA P-256 / SHA-256 — small, fast, universally accepted.
 
+use std::collections::HashMap;
 use std::fs::{OpenOptions, Permissions};
 use std::io::Write;
+use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use hudsucker::certificate_authority::RcgenAuthority;
-use hudsucker::rustls::crypto::aws_lc_rs;
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio_rustls::rustls::ServerConfig;
 
 use super::MitmError;
 
-/// LRU cache size for hudsucker's per-host leaf cert cache. Bumped from
-/// the previous 1_000 to 10_000 so a long browsing session that touches
-/// thousands of distinct subdomains (analytics, ad networks, embedded
-/// widgets, CDN sharded hosts) doesn't evict a leaf and re-mint it under
-/// a *different* serial number — that would change the cert thumbprint
-/// mid-session and break any in-page pinning / fingerprint logic the
-/// site applies to its own assets. Memory cost is still trivial: each
-/// cached entry is a small ECDSA leaf cert + key.
-const LEAF_CACHE_SIZE: u64 = 10_000;
+const DAY: Duration = Duration::from_secs(60 * 60 * 24);
+const ROOT_VALIDITY: Duration = Duration::from_secs(DAY.as_secs() * 365 * 10);
+/// Apple's limit for certificates of sites is 825 days. These are never stored.
+const SITE_VALIDITY: Duration = Duration::from_secs(DAY.as_secs() * 365);
 
-/// CA validity window. `time` crate accepts `OffsetDateTime`; we compute via
-/// `SystemTime + Duration` which both rcgen 0.14 helpers accept.
-const CA_VALIDITY_SECS: u64 = 60 * 60 * 24 * 365 * 10;
+/// Makes the certificates that the proxy shows to the web views.
+pub struct Authority {
+    root: Issuer<'static, KeyPair>,
+    /// The key of all the certificates it makes.
+    key: KeyPair,
+    made: Mutex<HashMap<String, Arc<ServerConfig>>>,
+}
+
+impl Authority {
+    pub fn new(cert_pem: &str, key_pem: &str) -> Result<Self, MitmError> {
+        let key = KeyPair::from_pem(key_pem)
+            .map_err(|e| MitmError::Ca(format!("parse CA key PEM: {e}")))?;
+        let root = Issuer::from_ca_cert_pem(cert_pem, key)
+            .map_err(|e| MitmError::Ca(format!("parse CA cert PEM: {e}")))?;
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| MitmError::Ca(format!("KeyPair::generate_for: {e}")))?;
+        Ok(Self {
+            root,
+            key,
+            made: Mutex::default(),
+        })
+    }
+
+    /// How to pose as `host`. A site keeps its certificate until Pouch quits,
+    /// because pages may notice if it changes.
+    pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>, MitmError> {
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(config) = made.get(host) {
+            return Ok(Arc::clone(config));
+        }
+        let config = self
+            .make(host)
+            .map_err(|e| MitmError::Ca(format!("certificate for {host}: {e}")))?;
+        made.insert(host.to_string(), Arc::clone(&config));
+        Ok(config)
+    }
+
+    fn make(
+        &self,
+        host: &str,
+    ) -> Result<Arc<ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
+        // Addresses need a field of their own, or WebKit refuses them.
+        let name = host.trim_start_matches('[').trim_end_matches([']', '.']);
+        let name = match name.parse::<IpAddr>() {
+            Ok(ip) => SanType::IpAddress(ip),
+            Err(_) => SanType::DnsName(name.try_into()?),
+        };
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = vec![name];
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, "Pouch");
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        set_validity(&mut params, SITE_VALIDITY);
+        let certificate = params.signed_by(&self.key, &self.root)?;
+
+        let key = PrivatePkcs8KeyDer::from(self.key.serialize_der());
+        let crypto = Arc::new(aws_lc_rs::default_provider());
+        let mut config = ServerConfig::builder_with_provider(crypto)
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.into()], PrivateKeyDer::from(key))?;
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(Arc::new(config))
+    }
+}
+
+fn set_validity(params: &mut CertificateParams, validity: Duration) {
+    let now = SystemTime::now();
+    params.not_before = (now - DAY).into();
+    params.not_after = (now - DAY + validity).into();
+}
 
 /// Load `~/Library/Application Support/Pouch/ca/pouch-ca.{pem,key}` if both
-/// files exist; otherwise generate a fresh ECDSA P-256 root CA and persist
-/// it. Returns the hudsucker [`RcgenAuthority`] that mints leaf certs.
-pub fn load_or_create_authority() -> Result<RcgenAuthority, MitmError> {
+/// files exist; otherwise generate a fresh ECDSA P-256 root CA and persist it.
+pub fn load_or_create_authority() -> Result<Authority, MitmError> {
     let dir = ca_directory()?;
     std::fs::create_dir_all(&dir)
         .map_err(|e| MitmError::Ca(format!("create_dir_all({}): {e}", dir.display())))?;
@@ -75,17 +140,7 @@ pub fn load_or_create_authority() -> Result<RcgenAuthority, MitmError> {
         );
         (cert_pem, key_pem)
     };
-
-    let key =
-        KeyPair::from_pem(&key_pem).map_err(|e| MitmError::Ca(format!("parse CA key PEM: {e}")))?;
-    let issuer = Issuer::from_ca_cert_pem(&cert_pem, key)
-        .map_err(|e| MitmError::Ca(format!("parse CA cert PEM: {e}")))?;
-
-    Ok(RcgenAuthority::new(
-        issuer,
-        LEAF_CACHE_SIZE,
-        aws_lc_rs::default_provider(),
-    ))
+    Authority::new(&cert_pem, &key_pem)
 }
 
 /// Write a file only the current user can read. Whoever has the CA key can
@@ -110,7 +165,7 @@ fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
 /// key_pem)` — the caller persists both to disk and re-parses them through
 /// [`Issuer::from_ca_cert_pem`] so the on-disk and in-memory representations
 /// always agree.
-fn generate_self_signed_ca() -> Result<(String, String), MitmError> {
+pub fn generate_self_signed_ca() -> Result<(String, String), MitmError> {
     let mut params = CertificateParams::new(Vec::<String>::new())
         .map_err(|e| MitmError::Ca(format!("CertificateParams::new: {e}")))?;
 
@@ -122,9 +177,7 @@ fn generate_self_signed_ca() -> Result<(String, String), MitmError> {
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
 
-    let now = SystemTime::now();
-    params.not_before = (now - Duration::from_secs(60)).into();
-    params.not_after = (now + Duration::from_secs(CA_VALIDITY_SECS)).into();
+    set_validity(&mut params, ROOT_VALIDITY);
 
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| MitmError::Ca(format!("KeyPair::generate_for: {e}")))?;

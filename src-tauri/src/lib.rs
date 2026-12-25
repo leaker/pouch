@@ -508,27 +508,12 @@ pub fn reload_from_config(app: &AppHandle) {
 /// `try_init` so a host application that already installed a subscriber
 /// (tests, embedding) doesn't panic.
 fn init_tracing() {
-    // Per-layer filtering: EnvFilter (TAURI_HOOK_LOG) gates only the fmt
-    // layer, so user-supplied filters like `hook=debug` don't accidentally
-    // suppress events the LearnerLayer needs. LearnerLayer does its own
-    // target/level filtering inside on_event.
-    use tracing_subscriber::layer::SubscriberExt;
-    use tracing_subscriber::util::SubscriberInitExt;
-    use tracing_subscriber::Layer;
-
-    let env_filter = tracing_filter_from_env();
-    let fmt_layer = tracing_subscriber::fmt::layer()
+    let _ = tracing_subscriber::fmt()
         .with_timer(LocalTime::new(time::macros::format_description!(
             "[year]-[month]-[day] [hour]:[minute]:[second]"
         )))
-        .with_filter(env_filter);
-
-    let registry = tracing_subscriber::registry().with(fmt_layer);
-    // LearnerLayer does its own target+level filtering inside on_event; an outer with_filter
-    // (Targets) was empirically shown to cause on_event to receive no events at all, so it is no longer wrapped.
-    #[cfg(target_os = "macos")]
-    let registry = registry.with(crate::mitm::LearnerLayer);
-    let _ = registry.try_init();
+        .with_env_filter(tracing_filter_from_env())
+        .try_init();
 }
 
 fn tracing_filter_from_env() -> EnvFilter {

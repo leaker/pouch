@@ -2,11 +2,9 @@
 //! root CA, prompts the user once to trust it via NSAlert, and routes the
 //! WKWebView through `127.0.0.1:<auto-port>` via Tauri's `macos-proxy` feature.
 //!
-//! The handler ([`handler::PouchHandler`]) consults [`crate::cache_store`]
-//! and [`crate::hook::ignore_filter`] on every request, short-circuiting
-//! cache HITs locally and writing back upstream MISSes. The companion
-//! [`learned::LearnerLayer`] observes hudsucker error events and self-learns
-//! hosts that need to bypass MITM (cert pinning, legacy TLS).
+//! [`proxy`] faces the web views, [`sites`] the internet, and [`handler`]
+//! decides between a file and the site. Hosts that Pouch cannot stand in for
+//! end up in [`learned`] and are passed on untouched.
 //!
 //! Windows uses WebView2's `WebResourceRequested` API natively (see
 //! `hook/platform/windows.rs`) so we never need a proxy there. Module
@@ -14,15 +12,19 @@
 //! declaration in `lib.rs`; no inner cfg attribute is needed here.
 
 mod ca;
+mod copy;
 mod handler;
 mod learned;
+mod network;
+mod proxy;
+mod sites;
+#[cfg(test)]
+mod tests;
 mod trust;
 mod web_view_cache;
 
-pub use learned::{is_learned_passthrough, load_learned_passthrough, LearnerLayer};
-
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use thiserror::Error;
 use tokio::runtime::Runtime;
@@ -45,14 +47,13 @@ pub enum MitmError {
 /// ask "what port did the proxy bind to?" without re-running startup.
 static PROXY_PORT: OnceLock<u16> = OnceLock::new();
 
-/// Dedicated multi-thread runtime that drives the hudsucker server task.
-/// Separate from Tauri's runtime, so nothing that happens there slows pages down.
+/// Dedicated multi-thread runtime for the proxy. Separate from Tauri's runtime,
+/// so nothing that happens there slows pages down.
 static MITM_RT: OnceLock<Runtime> = OnceLock::new();
 
-/// Start the MITM proxy. Synchronously installs the rustls aws-lc-rs
-/// `CryptoProvider`, loads (or generates) the persistent CA, binds a TCP
-/// listener on `127.0.0.1:0`, then spawns the hudsucker server task on a
-/// dedicated tokio runtime. Returns the chosen port.
+/// Start the proxy: load (or generate) the persistent CA, listen on a free
+/// port of `127.0.0.1`, and serve it from a runtime of its own. Returns the
+/// port.
 ///
 /// Idempotent: subsequent calls return the cached port.
 pub fn start(cache: Cache) -> Result<u16, MitmError> {
@@ -62,27 +63,26 @@ pub fn start(cache: Cache) -> Result<u16, MitmError> {
 
     // Load learned passthrough hosts before binding so the very first
     // request after restart already benefits from prior learning.
-    match load_learned_passthrough() {
+    match learned::load_learned_passthrough() {
         Ok(n) => tracing::info!(target: "hook", "[mitm] loaded {n} learned passthrough entries"),
         Err(e) => tracing::warn!(target: "hook", "[mitm] load learned passthrough failed: {e}"),
     }
+    allow_many_open_files();
 
-    // hudsucker's RcgenAuthority requires a process-wide `CryptoProvider`.
-    // `install_default()` returns Err if one was already installed — race-safe
-    // because nothing else in Pouch relies on a different one.
-    let _ = hudsucker::rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-    let authority = ca::load_or_create_authority()?;
+    let proxy = Arc::new(proxy::Proxy {
+        certificates: Arc::new(ca::load_or_create_authority()?),
+        sites: sites::Sites::new(&[])?,
+        cache,
+    });
 
     // Bind synchronously via std so we can read `local_addr()` and return the
-    // port to the caller before any async work starts. We hand the underlying
-    // socket to tokio inside the runtime block below.
-    let std_listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+    // port to the caller before any async work starts.
+    let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .map_err(|e| MitmError::Bind(e.to_string()))?;
-    std_listener
+    listener
         .set_nonblocking(true)
         .map_err(|e| MitmError::Bind(format!("set_nonblocking: {e}")))?;
-    let port = std_listener
+    let port = listener
         .local_addr()
         .map_err(|e| MitmError::Bind(format!("local_addr: {e}")))?
         .port();
@@ -94,72 +94,31 @@ pub fn start(cache: Cache) -> Result<u16, MitmError> {
             .build()
             .expect("failed to build tokio runtime for the MITM proxy")
     });
-
-    // `tokio::net::TcpListener::from_std` requires being called inside a
-    // tokio runtime context (it registers the fd with the reactor). Use
-    // `Handle::block_on` for the async glue but `enter()` for the sync
-    // conversion — we're not awaiting anything here, just registering.
+    // Handing the socket to tokio only works inside of its runtime.
     let _enter = rt.enter();
-    let tokio_listener = tokio::net::TcpListener::from_std(std_listener)
+    let listener = tokio::net::TcpListener::from_std(listener)
         .map_err(|e| MitmError::Bind(format!("TcpListener::from_std: {e}")))?;
-
-    // Build a native-tls upstream connector by hand and feed it to hudsucker
-    // through the generic `with_http_connector` builder method. We avoid
-    // hudsucker's `with_native_tls_connector` (still in 0.25.0) because its internal
-    // `HttpsConnector::from((HttpConnector::new(), tls))` skips
-    // `enforce_http(false)` on the inner http connector — every https URL is
-    // then rejected with "invalid URL, scheme is not http". By replicating
-    // its body and *adding* `enforce_http(false)` we get the behaviour
-    // upstream hyper-tls's own `HttpsConnector::new_` already applies (see
-    // hyper-tls 0.6.0 client.rs:53-57), so https URLs flow through correctly.
-    //
-    // The native-tls path matters because rustls (with webpki-roots and the
-    // strict default cipher / version policy) refuses some legacy TLS
-    // servers reachable from the OS keychain (older intermediate chains,
-    // ECDSA-on-old-curves, etc.). Switching to native-tls makes the upstream
-    // connector match what curl / Safari already accept, eliminating the
-    // need to "learn" passthrough hosts at runtime for cert reasons.
-    //
-    // We deliberately do NOT call `.with_websocket_connector(...)`. When
-    // `websocket_connector` is left as `None`, hudsucker forwards
-    // `connect_async_tls_with_config(.., None, ..)` to tokio-tungstenite,
-    // which falls back to a default native-tls `TlsConnector::new()` — same
-    // OS trust store as the http path, no separate dep needed.
-    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
-    http.enforce_http(false);
-    // Request ALPN h2 (with http/1.1 fallback) so the upstream client can
-    // multiplex many concurrent requests onto a single TCP connection per
-    // host instead of opening N parallel TCP — the latter trips per-IP
-    // connection limits on some servers (manifests as floods of "connection
-    // reset" errors when loading sites with high request fan-out).
-    // hyper-tls's `alpn` feature wires `negotiated_alpn() == "h2"` into
-    // `Connected::negotiated_h2()`, which hyper-util's legacy Client uses
-    // to switch the pool slot to HTTP/2 automatically. Servers that don't
-    // advertise h2 in ALPN transparently fall back to HTTP/1.1.
-    let tls = native_tls::TlsConnector::builder()
-        .request_alpns(&["h2", "http/1.1"])
-        .build()
-        .map_err(|e| MitmError::Build(format!("native_tls::TlsConnector::new: {e}")))?;
-    let https = hyper_tls::HttpsConnector::from((http, tokio_native_tls::TlsConnector::from(tls)));
-
-    let proxy = hudsucker::Proxy::builder()
-        .with_listener(tokio_listener)
-        .with_ca(authority)
-        .with_http_connector(https)
-        .with_http_handler(handler::PouchHandler::new(cache))
-        .build()
-        .map_err(|e| MitmError::Build(format!("{e:?}")))?;
-
-    rt.spawn(async move {
-        if let Err(e) = proxy.start().await {
-            tracing::error!(target: "hook", "[mitm] proxy exited with error: {e}");
-        }
-    });
+    rt.spawn(proxy.run(listener));
 
     let _ = PROXY_PORT.set(port);
     tracing::info!(target: "hook", "[mitm] listening on 127.0.0.1:{port}");
 
     Ok(port)
+}
+
+/// Every connection of a page takes two sockets here, and apps that the Finder
+/// starts may only have 256 files open.
+fn allow_many_open_files() {
+    /// `OPEN_MAX` in macOS' <sys/syslimits.h>, which every Mac allows.
+    const ENOUGH: libc::rlim_t = 10_240;
+    // SAFETY: both calls only read or write the struct behind the pointer.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < ENOUGH {
+            limit.rlim_cur = limit.rlim_max.min(ENOUGH);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
 }
 
 /// Port the proxy is listening on, if [`start`] succeeded. Read by

@@ -1,23 +1,16 @@
-//! Self-learning passthrough: when hudsucker emits an upstream TLS / connect
-//! ERROR for a host (cert pinning, legacy TLS 1.0/1.1 + RSA-KX, handshake
-//! failures rustls won't speak), record the host so the next CONNECT
-//! to it bypasses MITM and is byte-forwarded instead. Persisted across
-//! launches at `~/Library/Application Support/Pouch/cache/learned_passthrough.db`.
-//!
-//! The hook side is a `tracing_subscriber::Layer` ([`LearnerLayer`]) — hudsucker
-//! 0.25 has no user-facing error callback on its handler traits, so we tap
-//! the only signal it does emit: ERROR-level tracing events under spans whose
-//! `uri` field carries the offending `host:port`.
+//! Hosts that Pouch cannot stand in for, because the TLS handshake with them
+//! fails: they want TLS 1.3, for example, which the TLS of the system does not
+//! speak here. Connections to them are passed on untouched from then on. The
+//! list is kept in `~/Library/Application Support/Pouch/cache/learned_passthrough.db`.
 
 use std::collections::HashSet;
+use std::error::Error;
+use std::io;
 use std::path::PathBuf;
 use std::sync::RwLock;
 
 use rusqlite::Connection;
-use tracing::field::{Field, Visit};
-use tracing_subscriber::layer::Context;
-use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::Layer;
+use tokio_rustls::rustls;
 
 /// Hosts (lowercase, no port) we've decided to passthrough. Populated from
 /// disk on startup via [`load_learned_passthrough`] and grown at runtime by
@@ -224,181 +217,31 @@ fn persist_one(host: &str, reason: &str) {
     }
 }
 
-/// Span-extension wrapper so `on_event` can recover the originating CONNECT
-/// span's `uri` field (set in `on_new_span` via [`UriVisitor`]).
-#[derive(Clone)]
-struct SpanUri(String);
-
-struct UriVisitor(Option<String>);
-
-impl Visit for UriVisitor {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "uri" {
-            self.0 = Some(value.to_string());
-        }
-    }
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "uri" {
-            // Debug-formatted URIs are wrapped in quotes — strip them so the
-            // host extractor sees a clean `host:port` / `https://...` token.
-            let mut s = format!("{value:?}");
-            if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-                s = s[1..s.len() - 1].to_string();
-            }
-            self.0 = Some(s);
-        }
+/// Pass a site on from now on if `error` says that Pouch cannot stand in for
+/// it. Any other error may be gone the next time.
+pub fn consider(site: &str, error: &(dyn Error + 'static)) {
+    if let Some(reason) = refusal(error) {
+        learn_passthrough(site, &reason);
     }
 }
 
-/// Visitor that concatenates `error` / `error.sources` / `message` fields from
-/// a tracing event so we can pattern-match against the textual error chain.
-#[derive(Default)]
-struct ErrorVisitor(String);
-
-impl ErrorVisitor {
-    fn matches(name: &str) -> bool {
-        name == "error" || name == "message" || name.starts_with("error.")
-    }
-    fn push(&mut self, s: &str) {
-        if !self.0.is_empty() {
-            self.0.push(' ');
+/// The error of a TLS handshake among everything that led to `error`: with the
+/// site, or because the web view turned down our certificate.
+fn refusal(error: &(dyn Error + 'static)) -> Option<String> {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if error.is::<native_tls::Error>() {
+            return Some(error.to_string());
         }
-        self.0.push_str(s);
-    }
-}
-
-impl Visit for ErrorVisitor {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if Self::matches(field.name()) {
-            self.push(value);
+        if let Some(rustls::Error::AlertReceived(_)) = error.downcast_ref() {
+            return Some(error.to_string());
         }
-    }
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if Self::matches(field.name()) {
-            self.push(&format!("{value:?}"));
-        }
-    }
-}
-
-/// Whitelist of error patterns where switching to passthrough is plausible:
-/// legacy TLS handshakes, cert validation failures, unknown CAs. Transient
-/// failures (connection reset / refused / timeout / EOF) are excluded — they
-/// would learn good hosts and permanently break their MITM (cookie / cache).
-fn is_learnable_error(msg: &str) -> bool {
-    const PATTERNS: &[&str] = &[
-        "HandshakeFailure",
-        "received fatal alert",
-        "invalid peer certificate",
-        "host name mismatch",
-        "certificate not valid",
-        "unknown CA",
-        "unknown ca",
-        "protocol_version",
-    ];
-    PATTERNS.iter().any(|p| msg.contains(p))
-}
-
-/// Pull a host out of either a hudsucker CONNECT span uri (`host:port`) or
-/// the nested upgrade_websocket / serve_stream span (full URL). Returns
-/// `None` for empty / unparseable input.
-fn extract_host(uri: &str) -> Option<String> {
-    let s = uri.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if s.contains("://") {
-        // Full URL — let url crate parse it.
-        if let Ok(u) = url::Url::parse(s) {
-            if let Some(h) = u.host_str() {
-                return Some(h.to_ascii_lowercase());
-            }
-        }
-        return None;
-    }
-    normalise_host(s)
-}
-
-/// `tracing_subscriber::Layer` that watches for hudsucker ERROR events and
-/// promotes the offending host into the learned-passthrough set. Registered
-/// alongside the existing fmt layer in `lib.rs::init_tracing`.
-pub struct LearnerLayer;
-
-impl<S> Layer<S> for LearnerLayer
-where
-    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
-{
-    fn on_new_span(
-        &self,
-        attrs: &tracing::span::Attributes<'_>,
-        id: &tracing::Id,
-        ctx: Context<'_, S>,
-    ) {
-        let mut visitor = UriVisitor(None);
-        attrs.record(&mut visitor);
-        if let Some(uri) = visitor.0 {
-            if let Some(span) = ctx.span(id) {
-                span.extensions_mut().insert(SpanUri(uri));
-            }
-        }
-    }
-
-    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
-        let metadata = event.metadata();
-
-        // Prevent diagnostic logs emitted by LearnerLayer itself (target=hook) from looping back in here.
-        if metadata.target() == "hook" {
-            return;
-        }
-
-        // Diagnostic: confirm that hudsucker ERROR events are actually being dispatched in here.
-        if metadata.target().starts_with("hudsucker") && metadata.level() == &tracing::Level::ERROR
-        {
-            tracing::debug!(
-                target: "hook",
-                "[mitm] learner saw hudsucker error target={}",
-                metadata.target()
-            );
-        }
-
-        if metadata.level() != &tracing::Level::ERROR {
-            return;
-        }
-        if !metadata.target().starts_with("hudsucker") {
-            return;
-        }
-
-        // Filter out transient errors (connection reset / refused / timeout /
-        // EOF) where passthrough wouldn't help — learning them would
-        // permanently disable MITM on a perfectly good host.
-        let mut err_visitor = ErrorVisitor::default();
-        event.record(&mut err_visitor);
-        if !is_learnable_error(&err_visitor.0) {
-            tracing::trace!(
-                target: "hook",
-                "[mitm] skip learn (transient error): {}",
-                err_visitor.0.chars().take(80).collect::<String>()
-            );
-            return;
-        }
-
-        // Walk parent span scope newest-first; the closest span carrying a
-        // `uri` field is the one we want (CONNECT span for tunnel-level
-        // failures, GET span for upgrade_websocket failures — both contain
-        // host:port that we should learn).
-        let Some(span) = ctx.event_span(event) else {
-            return;
+        next = match error.downcast_ref::<io::Error>().and_then(|e| e.get_ref()) {
+            Some(inside) => Some(inside),
+            None => error.source(),
         };
-        let reason = err_visitor.0.clone();
-        for s in span.scope() {
-            let ext = s.extensions();
-            if let Some(uri) = ext.get::<SpanUri>() {
-                if let Some(host) = extract_host(&uri.0) {
-                    let _ = learn_passthrough(&host, &reason);
-                    return;
-                }
-            }
-        }
     }
+    None
 }
 
 #[cfg(test)]
@@ -417,39 +260,13 @@ mod tests {
     }
 
     #[test]
-    fn extract_host_handles_url_and_authority() {
-        assert_eq!(
-            extract_host("https://gs152.tzcq.longget.com:11013/").as_deref(),
-            Some("gs152.tzcq.longget.com")
-        );
-        assert_eq!(
-            extract_host("setcookie.net:443").as_deref(),
-            Some("setcookie.net")
-        );
-        assert_eq!(extract_host(""), None);
-    }
+    fn only_failed_handshakes_count() {
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::CertificateUnknown);
+        assert!(refusal(&io::Error::new(io::ErrorKind::InvalidData, alert)).is_some());
 
-    #[test]
-    fn learnable_error_recognition() {
-        // Should learn: TLS handshake / cert / CA failures where passthrough helps.
-        assert!(is_learnable_error("received fatal alert: HandshakeFailure"));
-        assert!(is_learnable_error(
-            "invalid peer certificate: certificate not valid for name 'foo'"
-        ));
-        assert!(is_learnable_error("A host name mismatch has occurred."));
-        assert!(is_learnable_error(
-            "rustls: invalid peer certificate: unknown CA"
-        ));
-        assert!(is_learnable_error("received fatal alert: protocol_version"));
-
-        // Should NOT learn: transient network errors, passthrough won't fix them.
-        assert!(!is_learnable_error(
-            "connection error error.sources=[connection reset]"
-        ));
-        assert!(!is_learnable_error("timed out"));
-        assert!(!is_learnable_error("connection refused"));
-        assert!(!is_learnable_error("unexpected end of file"));
-        assert!(!is_learnable_error(""));
+        assert!(refusal(&io::Error::from(io::ErrorKind::ConnectionReset)).is_none());
+        let other = rustls::Error::HandshakeNotComplete;
+        assert!(refusal(&io::Error::other(other)).is_none());
     }
 
     #[test]

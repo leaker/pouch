@@ -1,0 +1,768 @@
+//! The whole way from a page to a site and back, over real connections.
+
+use std::convert::Infallible;
+use std::future::{ready, Future, Ready};
+use std::iter::{once, Once};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use http::{header, HeaderMap, Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::{Body as _, Bytes, Frame, Incoming};
+use hyper::client::conn::{http1, http2};
+use hyper::service::service_fn;
+use hyper_util::client::legacy::connect::dns::Name;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Notify};
+use tokio::time::timeout;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::{client, server, TlsAcceptor, TlsConnector};
+use tower_service::Service;
+
+use super::ca::{generate_self_signed_ca, Authority};
+use super::proxy::Proxy;
+use super::sites::{empty, full, Body, Sites};
+use crate::cache_store::{Cache, Stored};
+use crate::hook::policy;
+
+/// Every name belongs to this computer.
+#[derive(Clone)]
+pub struct Resolver;
+
+impl Resolver {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Service<Name> for Resolver {
+    type Response = Once<SocketAddr>;
+    type Error = std::io::Error;
+    type Future = Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Name) -> Self::Future {
+        ready(Ok(once(SocketAddr::from(([127, 0, 0, 1], 0)))))
+    }
+}
+
+/// Someone who vouches for certificates.
+struct Root {
+    certificate: String,
+    authority: Arc<Authority>,
+}
+
+impl Root {
+    fn new() -> Self {
+        let (certificate, key) = generate_self_signed_ca().unwrap();
+        let authority = Arc::new(Authority::new(&certificate, &key).unwrap());
+        Self {
+            certificate,
+            authority,
+        }
+    }
+
+    /// Start a site at a port of its own.
+    async fn site<F, A>(&self, protocols: &[&str], talk: F) -> u16
+    where
+        F: Fn(server::TlsStream<TcpStream>) -> A + Send + Sync + 'static,
+        A: Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = ServerConfig::clone(&self.authority.server_config("site.test").unwrap());
+        config.alpn_protocols = protocols
+            .iter()
+            .map(|name| name.as_bytes().into())
+            .collect();
+        let tls = TlsAcceptor::from(Arc::new(config));
+        let talk = Arc::new(talk);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (tls, talk) = (tls.clone(), Arc::clone(&talk));
+                tokio::spawn(async move {
+                    if let Ok(stream) = tls.accept(stream).await {
+                        talk(stream).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// Start a site that answers requests.
+    async fn answering<F, A>(&self, protocols: &[&str], answer: F) -> u16
+    where
+        F: Fn(Request<Incoming>) -> A + Clone + Send + Sync + 'static,
+        A: Future<Output = Response<Body>> + Send + 'static,
+    {
+        let talk = move |stream| serve(stream, answer.clone());
+        self.site(protocols, talk).await
+    }
+}
+
+async fn serve<S, F, A>(stream: S, answer: F)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: Fn(Request<Incoming>) -> A + Send + Sync + 'static,
+    A: Future<Output = Response<Body>> + Send + 'static,
+{
+    let mut server = auto::Builder::new(TokioExecutor::new());
+    server.http1().max_headers(1000);
+    server.http2().max_header_list_size(256 * 1024);
+    let service = service_fn(|req| {
+        let answer = answer(req);
+        async move { Ok::<_, Infallible>(answer.await) }
+    });
+    let _ = server.serve_connection(TokioIo::new(stream), service).await;
+}
+
+/// A running proxy, a folder for its files, and what a page needs to use it.
+struct World {
+    proxy: SocketAddr,
+    cache: Cache,
+    _folder: TempDir,
+    ours: Root,
+    theirs: Root,
+}
+
+impl World {
+    async fn new() -> Self {
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_env_filter("hook=warn")
+            .try_init();
+        let (ours, theirs) = (Root::new(), Root::new());
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::at(folder.path());
+        let root = native_tls::Certificate::from_pem(theirs.certificate.as_bytes()).unwrap();
+        let proxy = Arc::new(Proxy {
+            certificates: Arc::clone(&ours.authority),
+            sites: Sites::new(&[root]).unwrap(),
+            cache: cache.clone(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(proxy.run(listener));
+        Self {
+            proxy: address,
+            cache,
+            _folder: folder,
+            ours,
+            theirs,
+        }
+    }
+
+    async fn tunnel(&self, site: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(self.proxy).await.unwrap();
+        let request = format!("CONNECT {site} HTTP/1.1\r\nHost: {site}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let answer = read_head(&mut stream).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        stream
+    }
+
+    /// Connect to a site as a page would, and expect a certificate of `root`.
+    async fn secure_tunnel(
+        &self,
+        site: &str,
+        protocols: &[&str],
+        root: &Root,
+    ) -> client::TlsStream<TcpStream> {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(root.certificate.as_bytes()).unwrap())
+            .unwrap();
+        let crypto = Arc::new(aws_lc_rs::default_provider());
+        let mut config = ClientConfig::builder_with_provider(crypto)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = protocols
+            .iter()
+            .map(|name| name.as_bytes().into())
+            .collect();
+        let name = site.rsplit_once(':').unwrap().0.to_string();
+        let name = ServerName::try_from(name).unwrap();
+        let stream = self.tunnel(site).await;
+        let connector = TlsConnector::from(Arc::new(config));
+        connector.connect(name, stream).await.unwrap()
+    }
+
+    async fn page(&self, site: &str, protocol: &str) -> Page {
+        let stream = self.secure_tunnel(site, &[protocol], &self.ours).await;
+        assert_eq!(
+            stream.get_ref().1.alpn_protocol(),
+            Some(protocol.as_bytes())
+        );
+        let stream = TokioIo::new(stream);
+        let connection = if protocol == "h2" {
+            let mut client = http2::Builder::new(TokioExecutor::new());
+            client.max_header_list_size(256 * 1024);
+            let (requests, connection) = client.handshake(stream).await.unwrap();
+            tokio::spawn(connection);
+            Connection::Http2(requests)
+        } else {
+            let mut client = http1::Builder::new();
+            client.max_headers(1000);
+            let (requests, connection) = client.handshake(stream).await.unwrap();
+            tokio::spawn(connection);
+            Connection::Http1(requests)
+        };
+        Page {
+            connection,
+            site: site.to_string(),
+        }
+    }
+
+    /// The file for a URL, as soon as it is there.
+    async fn saved(&self, url: &str) -> Stored {
+        let request = policy::Request::new(&Method::GET, url, &HeaderMap::new()).unwrap();
+        for _ in 0..500 {
+            if let Some(stored) = request.find(&self.cache) {
+                return stored;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{url} was not saved");
+    }
+}
+
+/// A connection of a web view.
+struct Page {
+    connection: Connection,
+    site: String,
+}
+
+enum Connection {
+    Http1(http1::SendRequest<Body>),
+    Http2(http2::SendRequest<Body>),
+}
+
+impl Page {
+    async fn send(&mut self, mut req: Request<Body>) -> Response<Incoming> {
+        let path = req.uri().path_and_query().unwrap().to_string();
+        let answer = match &mut self.connection {
+            Connection::Http1(requests) => {
+                let site = self.site.parse().unwrap();
+                req.headers_mut().insert(header::HOST, site);
+                requests.ready().await.unwrap();
+                requests.send_request(req).await
+            }
+            Connection::Http2(requests) => {
+                *req.uri_mut() = format!("https://{}{path}", self.site).parse().unwrap();
+                requests.ready().await.unwrap();
+                requests.send_request(req).await
+            }
+        };
+        answer.unwrap()
+    }
+
+    async fn get(&mut self, path: &str) -> (StatusCode, Bytes) {
+        let answer = self.send(get(path)).await;
+        let status = answer.status();
+        (
+            status,
+            answer.into_body().collect().await.unwrap().to_bytes(),
+        )
+    }
+}
+
+fn get(path: &str) -> Request<Body> {
+    Request::get(path).body(empty()).unwrap()
+}
+
+/// Everything up to the empty line.
+async fn read_head(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    String::from_utf8(head).unwrap()
+}
+
+/// No test may hang, that is one of the things they are about.
+async fn within<T>(seconds: u64, work: impl Future<Output = T>) -> T {
+    let result = timeout(Duration::from_secs(seconds), work).await;
+    result.expect("took too long")
+}
+
+#[tokio::test]
+async fn a_copy_is_saved_and_answers_next_time() {
+    let world = World::new().await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let port = world
+        .theirs
+        .answering(&["h2"], move |req| {
+            let turn = count.fetch_add(1, Ordering::Relaxed);
+            async move {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "text/javascript")
+                    .header(header::ETAG, "\"1\"")
+                    .body(full(format!("{} {turn}", req.uri().path())))
+                    .unwrap()
+            }
+        })
+        .await;
+    within(20, async {
+        for protocol in ["h2", "http/1.1"] {
+            let mut page = world.page(&format!("site.test:{port}"), protocol).await;
+            let path = format!("/{}.js", protocol.replace('/', "-"));
+            let before = asked.load(Ordering::Relaxed);
+            let first = page.send(get(&path)).await;
+            assert_eq!(first.headers()[header::CACHE_CONTROL], "no-cache");
+            assert!(!first.headers().contains_key(header::ETAG));
+            let first = first.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(first, format!("{path} {before}"));
+
+            let url = format!("https://site.test:{port}{path}");
+            let stored = world.saved(&url).await;
+            assert_eq!(stored.body, first);
+            assert_eq!(stored.metadata.original_url, url);
+            assert_eq!(page.get(&path).await, (StatusCode::OK, first));
+            assert_eq!(asked.load(Ordering::Relaxed), before + 1);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pieces_arrive_as_they_come() {
+    let world = World::new().await;
+    let go_on = Arc::new(Notify::new());
+    let wait = Arc::clone(&go_on);
+    let port = world
+        .theirs
+        .answering(&["h2"], move |_| {
+            let wait = Arc::clone(&wait);
+            async move {
+                let (pieces, body) = mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    pieces.send("one ").unwrap();
+                    wait.notified().await;
+                    pieces.send("two").unwrap();
+                });
+                Response::new(Pieces(body).boxed_unsync())
+            }
+        })
+        .await;
+    within(20, async {
+        for (path, protocol) in [("/2", "h2"), ("/1", "http/1.1")] {
+            let mut page = world.page(&format!("site.test:{port}"), protocol).await;
+            let mut body = page.send(get(path)).await.into_body();
+            let first = body.frame().await.unwrap().unwrap();
+            assert_eq!(first.data_ref().unwrap(), "one ");
+            go_on.notify_one();
+            assert_eq!(body.collect().await.unwrap().to_bytes(), "two");
+            let url = format!("https://site.test:{port}{path}");
+            assert_eq!(world.saved(&url).await.body, b"one two");
+        }
+    })
+    .await;
+}
+
+/// A body of unknown length.
+struct Pieces(mpsc::UnboundedReceiver<&'static str>);
+
+impl hyper::body::Body for Pieces {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let piece = self.0.poll_recv(cx);
+        piece.map(|piece| piece.map(|text| Ok(Frame::data(Bytes::from(text)))))
+    }
+}
+
+#[tokio::test]
+async fn long_headers_get_through() {
+    let world = World::new().await;
+    for protocol in ["h2", "http/1.1"] {
+        let port = world
+            .theirs
+            .answering(&[protocol], |req| async move {
+                let cookies = req.headers()[header::COOKIE].len();
+                let lines = req.headers().keys().filter(|name| *name != header::HOST);
+                let mut res = Response::builder();
+                for line in 0..150 {
+                    res = res.header(format!("x-line-{line}"), "x".repeat(500));
+                }
+                let seen = format!("{cookies} {}", lines.count());
+                res.body(full(seen)).unwrap()
+            })
+            .await;
+        within(20, async {
+            let mut page = world.page(&format!("site.test:{port}"), protocol).await;
+            let mut req = get("/");
+            let headers = req.headers_mut();
+            headers.insert(header::COOKIE, "c".repeat(60_000).parse().unwrap());
+            for line in 0..150 {
+                let name = header::HeaderName::try_from(format!("x-line-{line}")).unwrap();
+                headers.insert(name, "y".parse().unwrap());
+            }
+            let answer = page.send(req).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            assert_eq!(answer.headers()["x-line-149"].len(), 500);
+            let body = answer.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "60000 151");
+        })
+        .await;
+    }
+}
+
+/// Pages put a line for every cookie into a request over HTTP/2, and servers
+/// that speak HTTP/1.1 only read the first.
+#[tokio::test]
+async fn uploads_and_cookies_arrive_whole() {
+    let world = World::new().await;
+    let port = world
+        .theirs
+        .answering(&["h2"], |req| async move {
+            let cookies = req.headers()[header::COOKIE].clone();
+            assert_eq!(req.headers().get_all(header::COOKIE).iter().count(), 1);
+            let length = req.headers()[header::CONTENT_LENGTH].clone();
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(length, body.len().to_string());
+            assert!(body.iter().all(|byte| *byte == 7));
+            let mut res = Response::new(full(body.len().to_string()));
+            res.headers_mut().insert("x-cookies", cookies);
+            res
+        })
+        .await;
+    within(20, async {
+        for protocol in ["h2", "http/1.1"] {
+            let mut page = world.page(&format!("site.test:{port}"), protocol).await;
+            let body = Bytes::from(vec![7; 5_000_000]);
+            let req = Request::post("/upload")
+                .header(header::COOKIE, "a=1")
+                .header(header::COOKIE, "b=2")
+                .header(header::CONTENT_LENGTH, body.len())
+                .body(full(body))
+                .unwrap();
+            let answer = page.send(req).await;
+            assert_eq!(answer.headers()["x-cookies"], "a=1; b=2");
+            let body = answer.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "5000000");
+        }
+    })
+    .await;
+}
+
+/// Servers close idle connections, sometimes just when a request goes out.
+#[tokio::test]
+async fn a_closed_connection_does_not_show() {
+    let world = World::new().await;
+    let port = world
+        .theirs
+        .site(&["http/1.1"], |mut stream| async move {
+            read_head(&mut stream).await;
+            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            // The next one gets no answer.
+            let _ = stream.read_u8().await;
+        })
+        .await;
+    within(20, async {
+        let mut page = world.page(&format!("site.test:{port}"), "h2").await;
+        for turn in 0..20 {
+            let answer = page.get(&format!("/{turn}")).await;
+            assert_eq!(answer, (StatusCode::OK, Bytes::from("ok")), "{turn}");
+        }
+    })
+    .await;
+}
+
+/// A page asks for everything at once, and some sites turn down more
+/// connections than browsers open.
+#[tokio::test]
+async fn six_connections_at_most() {
+    let world = World::new().await;
+    for protocol in ["http/1.1", "h2"] {
+        let busy = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::clone(&most);
+        let port = world
+            .theirs
+            .answering(&[protocol], move |_| {
+                let busy = Arc::clone(&busy);
+                most.fetch_max(busy.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                let (pieces, body) = mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    pieces.send("sl").unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    busy.fetch_sub(1, Ordering::Relaxed);
+                    pieces.send("ow").unwrap();
+                });
+                ready(Response::new(Pieces(body).boxed_unsync()))
+            })
+            .await;
+        let site = format!("site.test:{port}");
+        let Connection::Http2(requests) = world.page(&site, "h2").await.connection else {
+            unreachable!()
+        };
+        within(20, async {
+            let answers = (0..30).map(|number| {
+                let mut requests = requests.clone();
+                let request = get(&format!("https://{site}/{number}"));
+                tokio::spawn(async move {
+                    let answer = requests.send_request(request).await.unwrap();
+                    answer.into_body().collect().await.unwrap().to_bytes()
+                })
+            });
+            for answer in answers.collect::<Vec<_>>() {
+                assert_eq!(answer.await.unwrap(), "slow");
+            }
+        })
+        .await;
+        let peak = peak.load(Ordering::Relaxed);
+        // HTTP/2 takes them all over the same connection.
+        assert!(
+            if protocol == "h2" {
+                peak > 6
+            } else {
+                peak == 6
+            },
+            "{peak}"
+        );
+    }
+}
+
+/// Pages that show several videos leave most of them waiting.
+#[tokio::test]
+async fn waiting_responses_hold_up_nothing() {
+    let world = World::new().await;
+    let port = world
+        .theirs
+        .answering(&["h2"], |req| async move {
+            let length = if req.uri().path() == "/small" {
+                10
+            } else {
+                20_000_000
+            };
+            let res = Response::builder().header(header::CACHE_CONTROL, "no-store");
+            res.body(full(vec![1; length])).unwrap()
+        })
+        .await;
+    within(30, async {
+        let site = format!("site.test:{port}");
+        let mut waiting = Vec::new();
+        for _ in 0..8 {
+            let mut page = world.page(&site, "h2").await;
+            waiting.push((page.send(get("/video")).await, page));
+        }
+        // Until all of them are stuck.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut page = world.page(&site, "h2").await;
+        assert_eq!(page.get("/small").await.1.len(), 10);
+        for (video, _page) in waiting {
+            let body = video.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.len(), 20_000_000);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn websockets_are_up_to_page_and_site() {
+    let world = World::new().await;
+    let port = world
+        .theirs
+        .site(&["http/1.1"], |mut stream| async move {
+            let request = read_head(&mut stream).await;
+            if request.starts_with("GET /refused ") {
+                let answer = "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno";
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                return;
+            }
+            assert!(request.contains("\r\nSec-WebSocket-Extensions: permessage-deflate\r\n"));
+            assert!(request.contains("\r\nSec-WebSocket-Protocol: a, b\r\n"));
+            assert_eq!(request.to_lowercase().matches("\r\nhost: ").count(), 1);
+            // Some servers do not wait before they send the first message.
+            let answer = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Protocol: b\r\n\r\nhello ";
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            let (mut from, mut to) = tokio::io::split(stream);
+            let _ = tokio::io::copy(&mut (&mut from).take(5), &mut to).await;
+        })
+        .await;
+    let site = format!("site.test:{port}");
+    let request = |path: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: {site}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Key: a\r\nSec-WebSocket-Protocol: a, b\r\n\
+             Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+        )
+    };
+    within(20, async {
+        let mut socket = world.secure_tunnel(&site, &["http/1.1"], &world.ours).await;
+        socket.write_all(request("/chat").as_bytes()).await.unwrap();
+        let answer = read_head(&mut socket).await;
+        assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
+        assert!(
+            answer.contains("\r\nSec-WebSocket-Protocol: b\r\n"),
+            "{answer}"
+        );
+        socket.write_all(b"world").await.unwrap();
+        // The site hangs up after that, and so does the proxy.
+        let mut messages = Vec::new();
+        let _ = socket.read_to_end(&mut messages).await;
+        assert_eq!(messages, b"hello world");
+
+        let mut socket = world.secure_tunnel(&site, &["http/1.1"], &world.ours).await;
+        socket
+            .write_all(request("/refused").as_bytes())
+            .await
+            .unwrap();
+        let answer = read_head(&mut socket).await;
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+    })
+    .await;
+}
+
+/// Web views use the same connection for all kinds of requests.
+#[tokio::test]
+async fn files_answer_after_other_requests() {
+    let world = World::new().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve(stream, |req| async move {
+                Response::new(full(format!("{} from the site", req.method())))
+            }));
+        }
+    });
+    within(20, async {
+        for (turn, method) in ["OPTIONS", "POST", "GET"].into_iter().enumerate() {
+            let stream = world.tunnel(&format!("site.test:{port}")).await;
+            let stream = TokioIo::new(stream);
+            let (requests, connection) = http1::handshake(stream).await.unwrap();
+            tokio::spawn(connection);
+            let mut page = Page {
+                connection: Connection::Http1(requests),
+                site: format!("site.test:{port}"),
+            };
+            let first = Request::builder().method(method).uri("/api");
+            let first = page.send(first.body(empty()).unwrap()).await;
+            let first = first.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(first, format!("{method} from the site"));
+
+            let path = format!("/{turn}.js");
+            let key = format!("http://site.test:{port}{path}");
+            let file = policy::Request::new(&Method::GET, &key, &HeaderMap::new()).unwrap();
+            let metadata = file.keep(StatusCode::OK, &HeaderMap::new()).unwrap();
+            file.save(&world.cache, b"from the file", metadata);
+            assert_eq!(page.get(&path).await.1, "from the file");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn addresses_have_certificates_too() {
+    let world = World::new().await;
+    let mut page = within(20, world.page("127.0.0.1:1", "h2")).await;
+    // Nothing listens there.
+    let (status, _) = within(20, page.get("/")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+}
+
+/// The first byte tells that this is neither TLS nor HTTP.
+#[tokio::test]
+async fn other_protocols_are_passed_on() {
+    let world = World::new().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (mut from, mut to) = stream.split();
+        tokio::io::copy(&mut from, &mut to).await.unwrap();
+    });
+    within(20, async {
+        let mut stream = world.tunnel(&format!("site.test:{port}")).await;
+        stream.write_all(b"\x05\x01\x00").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut echo = Vec::new();
+        stream.read_to_end(&mut echo).await.unwrap();
+        assert_eq!(echo, b"\x05\x01\x00");
+    })
+    .await;
+}
+
+/// Thousands of requests, of which pages cancel some: every other one is
+/// answered, with the right body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_request_is_lost() {
+    const PAGES: usize = 8;
+    const REQUESTS: usize = 400;
+    let world = World::new().await;
+    let port = world
+        .theirs
+        .answering(&["h2"], |req| async move {
+            let number: usize = req.uri().path()[1..].parse().unwrap();
+            let mut res = Response::new(full(body(number)));
+            if number % 5 != 0 {
+                let headers = res.headers_mut();
+                headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            }
+            res
+        })
+        .await;
+    /// From nothing to about 300 KB.
+    fn body(number: usize) -> Vec<u8> {
+        vec![number as u8; (number * 7919) % 1000 * (number % 3) * 150]
+    }
+    within(90, async {
+        let site = format!("site.test:{port}");
+        let mut pages = Vec::new();
+        for page_number in 0..PAGES {
+            let page = world.page(&site, "h2").await;
+            let Connection::Http2(requests) = page.connection else {
+                unreachable!()
+            };
+            for turn in 0..REQUESTS {
+                let mut requests = requests.clone();
+                // Half of the pages ask for the same.
+                let number = page_number / 2 * REQUESTS + turn;
+                let url = format!("https://{site}/{number}");
+                pages.push(tokio::spawn(async move {
+                    requests.ready().await.unwrap();
+                    let answer = requests.send_request(get(&url)).await.unwrap();
+                    assert_eq!(answer.status(), StatusCode::OK, "{url}");
+                    let mut answer = answer.into_body();
+                    if number % 7 == 0 {
+                        // The user leaves the page.
+                        let _ = answer.frame().await;
+                        return;
+                    }
+                    assert_eq!(answer.size_hint().exact(), Some(body(number).len() as u64));
+                    let answer = answer.collect().await.unwrap().to_bytes();
+                    assert!(answer == body(number), "{url}");
+                }));
+            }
+        }
+        for page in pages {
+            page.await.unwrap();
+        }
+    })
+    .await;
+}

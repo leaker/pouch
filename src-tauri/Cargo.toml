@@ -72,7 +72,8 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"
 # Downloads, verifies and installs updates (`src/updater.rs`, configured via
 # `tauri.conf.json -> plugins.updater`). Windows only shows a notice.
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
-# Only for the cheap way to flush a file (`F_BARRIERFSYNC`), which std lacks.
+# For what std lacks: the cheap way to flush a file (`F_BARRIERFSYNC`) and the
+# limit of open files.
 libc = "0.2"
 # AppKit and WebKit bindings for the dialogs, the titlebar buttons and the
 # gaps in wry's web view (`src/webkit.rs`); the versions match wry's.
@@ -96,40 +97,24 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
     "block2",
     "objc2-app-kit",
 ] }
-# MITM proxy (mitm/ module). hudsucker = HTTP/S MITM core (CONNECT
-# parsing + per-host leaf cert generation via rcgen). We explicitly pick
-# `decoder + http2 + native-tls-client + rcgen-ca` instead of the `full`
-# feature because `full` also enables `openssl-ca`, which pulls in
-# `openssl-sys` / system openssl. That breaks the universal-apple-darwin CI
-# build: cross-compiling x86_64-apple-darwin from an aarch64-apple-darwin host
-# fails openssl pkg-config probing ($HOST != $TARGET). pouch signs the CA via
-# rcgen and never uses hudsucker's openssl-ca path, so the openssl dep is dead
-# code. macOS-only — Windows uses WebView2's WebResourceRequested API natively
-# (see hook/platform/windows.rs).
-hudsucker = { version = "0.25", default-features = false, features = [
-    "decoder",
-    "http2",
-    "native-tls-client",
-    "rcgen-ca",
-] }
-rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
-# The aws_lc_rs CryptoProvider feature must be enabled on rustls so we can
-# call `rustls::crypto::aws_lc_rs::default_provider()` for the proxy's own
-# side of the connection (the one facing the webview).
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-# For the custom native-tls upstream connector in `src/mitm/mod.rs`, which
-# replaces hudsucker's own `with_native_tls_connector()`: that one (still in
-# 0.25.0) builds its `HttpConnector` without `enforce_http(false)`, so every
-# https URL fails with "invalid URL, scheme is not http". The system TLS stack
-# reaches legacy game / WebSocket servers that rustls refuses.
-hyper-tls = { version = "0.6", features = ["alpn"] }
-hyper-util = { version = "0.1", features = ["client-legacy"] }
-native-tls = "0.2"
-tokio-native-tls = "0.3"
-# Used by mitm/handler.rs to collect hudsucker's response Body into bytes for
-# cache write-through (`BodyExt::collect`). Already in the lockfile via
-# hudsucker's transitive deps; promoting to a direct edge for clarity.
+# The proxy that the web views go through (`src/mitm/`): hyper speaks HTTP on
+# both sides of it.
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
 http-body-util = "0.1"
+tower-service = "0.3"
+tokio = { version = "1", features = ["io-util", "net"] }
+# TLS towards the web views, with certificates made on the fly.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# TLS towards the sites. It is the one of the system, which reaches legacy game
+# and WebSocket servers that rustls refuses.
+hyper-tls = { version = "0.6", features = ["alpn"] }
+native-tls = "0.2"
+# To save the files unpacked.
+brotli-decompressor = "6"
+flate2 = "1"
+zstd = { version = "0.14", default-features = false }
 
 [profile.release]
 lto = true
