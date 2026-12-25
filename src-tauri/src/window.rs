@@ -121,7 +121,7 @@ pub(crate) fn open(app: &AppHandle, url: Url) -> tauri::Result<WebviewWindow> {
 /// form the way the page wrote it.
 fn open_for_page(app: &AppHandle, url: Url, features: NewWindowFeatures) -> NewWindowResponse<Wry> {
     if !matches!(url.scheme(), "http" | "https" | "about" | "blob") {
-        tracing::warn!(target: "hook", "[window] no window for {url}");
+        tracing::warn!(target: "hook", "[window] no window for a {}: address", url.scheme());
         return NewWindowResponse::Deny;
     }
     let settings = app.state::<Settings>();

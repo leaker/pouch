@@ -4,7 +4,6 @@
 //! Users attach it to reports, so it leaves out what an address may give away
 //! (the query, the fragment and the password) and the name of their home folder.
 
-use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -96,7 +95,7 @@ impl Write for &LogFile {
         let text = String::from_utf8_lossy(entry);
         let mut line = without_secrets(&text);
         if let Some(home) = &self.home {
-            line = line.replace(home, "~").into();
+            line = line.replace(home, "~");
         }
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         if file
@@ -120,28 +119,28 @@ impl Write for &LogFile {
 }
 
 /// `text` with the addresses in it cut off at their query, and without names
-/// and passwords in front of the host. In the names of saved files, `%3F` is
-/// the question mark.
-fn without_secrets(text: &str) -> Cow<'_, str> {
-    if !["://", "%3F"].iter().any(|sign| text.contains(sign)) {
-        return text.into();
-    }
-    let words = text.split_inclusive(char::is_whitespace);
-    words.map(clean).collect::<String>().into()
+/// and passwords in front of the host.
+fn without_secrets(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(clean)
+        .collect()
 }
 
 fn clean(word: &str) -> String {
     let (before, rest) = match word.find("://") {
         Some(at) => word.split_at(at + 3),
-        None if word.contains("%3F") => ("", word),
+        // The name of a saved file or, hopefully, something harmless.
+        None if word.contains('/') => ("", word),
         None => return word.to_owned(),
     };
     let site = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let rest = rest[..site]
         .rfind('@')
         .map_or(rest, |login| &rest[login + 1..]);
-    let ends = ["?", "#", "%3F"].iter().filter_map(|sign| rest.find(sign));
-    match ends.min() {
+    // Some sites have an address in the path of another, with its query.
+    let letters = rest.to_ascii_lowercase();
+    let ends = ["?", "#", "%3f", "%23"].map(|sign| letters.find(sign));
+    match ends.into_iter().flatten().min() {
         Some(end) => {
             let space = &word[word.trim_end().len()..];
             format!("{before}{}…{space}", &rest[..end])
@@ -171,6 +170,18 @@ mod tests {
             (
                 "cannot save a.example/b.js%3Fkey=secret: disk full",
                 "cannot save a.example/b.js… disk full",
+            ),
+            (
+                "cannot save a.example/b?key=secret: disk full",
+                "cannot save a.example/b… disk full",
+            ),
+            (
+                "https://a.example/login/https%3a%2f%2fb.example%2f%3fsecret\n",
+                "https://a.example/login/https%3a%2f%2fb.example%2f…\n",
+            ),
+            (
+                "refused blob:https://a.example/1-2#secret",
+                "refused blob:https://a.example/1-2…",
             ),
             ("is that so? #1\n", "is that so? #1\n"),
         ] {
