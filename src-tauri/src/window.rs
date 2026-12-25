@@ -22,6 +22,7 @@ use url::Url;
 
 use crate::config::{Config, WindowDimensions};
 use crate::geometry::{self, Placement};
+use crate::inject::Scripts;
 
 /// Title of a window that has nothing to show yet. A page that finishes
 /// loading under this title has none of its own.
@@ -54,18 +55,34 @@ pub(crate) struct Settings {
     /// Whether pages may use service workers.
     service_workers: bool,
     /// The user's own scripts; see [`crate::inject`].
-    scripts: Vec<String>,
+    scripts: Mutex<Scripts>,
     popups: Mutex<PopupLimiter>,
 }
 
 impl Settings {
-    pub(crate) fn new(config: &Config, scripts: Vec<String>) -> Self {
+    pub(crate) fn new(config: &Config, scripts: Scripts) -> Self {
         Self {
             dimensions: config.window_dimensions,
             service_workers: config.service_workers,
-            scripts,
+            scripts: Mutex::new(scripts),
             popups: Mutex::default(),
         }
+    }
+
+    /// What runs at the start of every document, in this order.
+    fn page_scripts(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        if !self.service_workers {
+            all.push(NO_SERVICE_WORKERS.to_owned());
+        }
+        if let Ok(scripts) = self.scripts.lock() {
+            #[cfg(target_os = "windows")]
+            if !scripts.sources.is_empty() {
+                all.push(crate::inject::NEXT_DOCUMENT.to_owned());
+            }
+            all.extend_from_slice(&scripts.sources);
+        }
+        all
     }
 }
 
@@ -175,6 +192,7 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let label = format!("{label}{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let app_for_popups = app.clone();
+    #[cfg_attr(target_os = "macos", expect(unused_mut))]
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title(title)
         // Pouch is a debugging tool: release builds have the inspector too.
@@ -186,18 +204,34 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
         .on_document_title_changed(show_page_title)
         .on_page_load(show_progress)
         .on_new_window(move |url, features| open_for_page(&app_for_popups, url, features));
-    let settings = app.state::<Settings>();
-    if !settings.service_workers {
-        builder = builder.initialization_script_for_all_frames(NO_SERVICE_WORKERS);
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.zoom_hotkeys_enabled(true);
     }
     #[cfg(target_os = "windows")]
-    if !settings.scripts.is_empty() {
-        builder = builder.initialization_script_for_all_frames(crate::inject::NEXT_DOCUMENT);
-    }
-    for script in &settings.scripts {
+    for script in app.state::<Settings>().page_scripts() {
         builder = builder.initialization_script_for_all_frames(script);
     }
     builder
+}
+
+/// Read `inject/` again, so that the next page of every window gets the scripts
+/// as they are now. On Windows, scripts cannot be taken back; that needs a
+/// restart.
+#[cfg(target_os = "macos")]
+pub(crate) fn refresh_scripts(app: &AppHandle) {
+    let settings = app.state::<Settings>();
+    let new = crate::inject::load();
+    match settings.scripts.lock() {
+        Ok(mut scripts) if *scripts != new => {
+            new.log();
+            *scripts = new;
+        }
+        _ => return,
+    }
+    for window in app.webview_windows().values() {
+        crate::webkit::set_scripts(window, settings.page_scripts());
+    }
 }
 
 /// The window in front. That is the one a menu command or a message is meant
@@ -265,6 +299,8 @@ fn add_macos_parts(window: &WebviewWindow, loading: bool) {
     if let Err(e) = crate::webkit::complete(window) {
         tracing::warn!(target: "hook", "[window] {label}: completing the web view failed: {e}");
     }
+    let settings = window.state::<Settings>();
+    crate::webkit::set_scripts(window, settings.page_scripts());
 }
 
 /// Show `document.title`, now and whenever it changes.
@@ -293,6 +329,8 @@ fn show_progress(window: WebviewWindow, page: PageLoadPayload<'_>) {
     #[cfg(target_os = "macos")]
     crate::titlebar::set_loading(window.label(), loading);
     if loading {
+        #[cfg(target_os = "macos")]
+        crate::browse::restore_zoom(&window, page.url());
         set_title(&window, LOADING_TITLE);
     } else if is_waiting(&window) {
         set_title(&window, page.url().host_str().unwrap_or(FALLBACK_TITLE));

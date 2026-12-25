@@ -14,8 +14,8 @@
 # A release writes this file when it starts for the first time, and never
 # changes it afterwards. To get a new copy, delete it and start Pouch again.
 #
-# Reload: edits take effect on the next launch. The titlebar Reload button
-# (Cmd+R) re-reads this file by restarting the application.
+# Reload: edits take effect on the next launch. On macOS, View > Reload from
+# Config (Option+Cmd+R) starts Pouch again.
 #
 # Mistakes: Pouch leaves out only the setting or the list entry that it does not
 # understand, and tells you at launch which line to correct. Save the file as

@@ -12,6 +12,8 @@ mod address;
 #[cfg(target_os = "macos")]
 mod alert;
 mod bootstrap;
+#[cfg(target_os = "macos")]
+mod browse;
 mod cache_store;
 #[cfg(target_os = "macos")]
 mod challenge;
@@ -73,6 +75,11 @@ pub fn run() {
 
     let build_result = builder
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                menu::complete(mtm);
+            }
+
             // The user's files have to be in place before anything reads them.
             #[cfg(windows)]
             migrate::migrate_legacy_windows_data();
@@ -101,7 +108,7 @@ pub fn run() {
 
             // The user's own scripts.
             let scripts = inject::load();
-            tracing::info!(target: "hook", "[startup] {} script(s) from inject/", scripts.len());
+            scripts.log();
             app.manage(window::Settings::new(&cfg, scripts));
             app.manage(geometry::Memory::load());
 

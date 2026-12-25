@@ -2,20 +2,34 @@
 //! above the page. There, WebView2 opens the DevTools with F12, and an update
 //! announces itself.
 
+use objc2_app_kit::{NSApplication, NSEventModifierFlags};
+use objc2_foundation::MainThreadMarker;
 use tauri::menu::{
     AboutMetadata, Menu, MenuBuilder, MenuEvent, MenuItem, MenuItemBuilder, PredefinedMenuItem,
     SubmenuBuilder, WINDOW_SUBMENU_ID,
 };
 use tauri::{AppHandle, Wry};
 
+use crate::browse::{self, Action, Zoom};
 use crate::{prompt, titlebar, updater, util, window};
 
 // The entries that Pouch handles itself; macOS does the others.
 const CHECK_FOR_UPDATES: &str = "pouch.check_for_updates";
 const NEW_WINDOW: &str = "pouch.new_window";
-const OPEN_DEVTOOLS: &str = "pouch.open_devtools";
-const RELOAD: &str = "pouch.reload";
+const TOGGLE_DEVTOOLS: &str = "pouch.toggle_devtools";
+const RELOAD_CONFIG: &str = "pouch.reload_config";
 const REVEAL_FOLDER: &str = "pouch.reveal_folder";
+
+/// The entries for the page in the front window.
+const RELOAD: &str = "pouch.page.reload";
+const RELOAD_FROM_ORIGIN: &str = "pouch.page.reload_from_origin";
+const BACK: &str = "pouch.page.back";
+const FORWARD: &str = "pouch.page.forward";
+const ACTUAL_SIZE: &str = "pouch.page.actual_size";
+const ZOOM_IN: &str = "pouch.page.zoom_in";
+const ZOOM_IN_TOO: &str = "pouch.page.zoom_in_too";
+const ZOOM_IN_TEXT: &str = "Zoom In";
+const ZOOM_OUT: &str = "pouch.page.zoom_out";
 
 /// The name in the menu. The one in `package_info()` is Cargo's, in lower case.
 const NAME: &str = "Pouch";
@@ -54,7 +68,7 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .build()?;
 
     let file = SubmenuBuilder::new(app, "File")
-        .item(&entry(NEW_WINDOW, "New Window", Some("CmdOrCtrl+N"))?)
+        .item(&entry(NEW_WINDOW, "New Window", Some("Cmd+N"))?)
         .separator()
         .close_window()
         .build()?;
@@ -71,27 +85,68 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .build()?;
 
     let view = SubmenuBuilder::new(app, "View")
-        .item(&entry(OPEN_DEVTOOLS, "Open DevTools", Some("F12"))?)
+        .item(&entry(RELOAD, "Reload Page", Some("Cmd+R"))?)
+        .item(&entry(
+            RELOAD_FROM_ORIGIN,
+            "Reload Page Without Cache",
+            Some("Cmd+Shift+R"),
+        )?)
+        .separator()
+        .item(&entry(ACTUAL_SIZE, "Actual Size", Some("Cmd+0"))?)
+        // See `complete`.
+        .item(&entry(ZOOM_IN, ZOOM_IN_TEXT, Some("Cmd+NumpadAdd"))?)
+        .item(&entry(ZOOM_IN_TOO, ZOOM_IN_TEXT, Some("Cmd+="))?)
+        .item(&entry(ZOOM_OUT, "Zoom Out", Some("Cmd+-"))?)
+        .separator()
+        .item(&entry(TOGGLE_DEVTOOLS, "Toggle DevTools", Some("F12"))?)
         .item(&entry(
             REVEAL_FOLDER,
             "Reveal Pouch Folder in Finder",
-            Some("CmdOrCtrl+Shift+O"),
+            Some("Cmd+Shift+O"),
         )?)
         .separator()
-        .item(&entry(RELOAD, "Reload from Config", Some("CmdOrCtrl+R"))?)
+        .item(&entry(
+            RELOAD_CONFIG,
+            "Reload from Config",
+            Some("Cmd+Alt+R"),
+        )?)
+        .build()?;
+
+    let history = SubmenuBuilder::new(app, "History")
+        .item(&entry(BACK, "Back", Some("Cmd+["))?)
+        .item(&entry(FORWARD, "Forward", Some("Cmd+]"))?)
         .build()?;
 
     // By this id, Tauri tells macOS to list the open windows here.
     let window = SubmenuBuilder::with_id(app, WINDOW_SUBMENU_ID, "Window")
         .minimize()
         .maximize()
-        .separator()
-        .close_window()
         .build()?;
 
     MenuBuilder::new(app)
-        .items(&[&pouch, &file, &edit, &view, &window])
+        .items(&[&pouch, &file, &edit, &view, &history, &window])
         .build()
+}
+
+/// Make `+` and `=` do the same with Cmd, once the menu bar is there. Which of
+/// them needs Shift depends on the keyboard, so an entry for each is needed. The
+/// second one stays out of sight.
+pub(crate) fn complete(mtm: MainThreadMarker) {
+    let menus = NSApplication::sharedApplication(mtm).mainMenu();
+    let menus = menus.iter().flat_map(|bar| bar.itemArray());
+    let entries = menus
+        .filter_map(|menu| menu.submenu())
+        .flat_map(|menu| menu.itemArray())
+        .filter(|entry| entry.title().to_string() == ZOOM_IN_TEXT);
+    for entry in entries {
+        if entry.keyEquivalent().to_string() == "+" {
+            // Not only the one on the number pad.
+            entry.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        } else {
+            entry.setAllowsKeyEquivalentWhenHidden(true);
+            entry.setHidden(true);
+        }
+    }
 }
 
 /// The user has chosen an entry.
@@ -101,17 +156,31 @@ pub(crate) fn choose(app: &AppHandle, event: MenuEvent) {
             tauri::async_runtime::spawn(updater::check_interactive(app.clone()));
         }
         NEW_WINDOW => prompt::new_window(app),
-        OPEN_DEVTOOLS => {
+        TOGGLE_DEVTOOLS => {
             if let Some(window) = window::front(app) {
                 titlebar::toggle_devtools(&window);
             }
         }
-        RELOAD => crate::reload_from_config(app),
+        RELOAD_CONFIG => crate::reload_from_config(app),
         REVEAL_FOLDER => {
             if let Err(e) = util::reveal_pouch_folder() {
                 tracing::warn!(target: "hook", "[menu] the folder did not open: {e}");
             }
         }
-        _ => {}
+        id => {
+            let action = match id {
+                RELOAD => Action::Reload,
+                RELOAD_FROM_ORIGIN => Action::ReloadFromOrigin,
+                BACK => Action::Back,
+                FORWARD => Action::Forward,
+                ACTUAL_SIZE => Action::Zoom(Zoom::Reset),
+                ZOOM_IN | ZOOM_IN_TOO => Action::Zoom(Zoom::In),
+                ZOOM_OUT => Action::Zoom(Zoom::Out),
+                _ => return,
+            };
+            if let Some(window) = window::front(app) {
+                browse::act(&window, action);
+            }
+        }
     }
 }

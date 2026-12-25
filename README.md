@@ -16,7 +16,7 @@ Pouch turns any web page into a standalone desktop app on macOS and Windows, the
 - Tweaks survive reloads automatically — no DevTools session to keep open, no rebuild step.
 - Skip the cache on chosen hosts or URL patterns (analytics, telemetry, CDNs) so they always hit the network.
 - Configure startup URLs, window size, and ignore rules in a single TOML file with inline docs.
-- DevTools available with F12. On macOS, three titlebar buttons add reveal-folder / reload-from-config / toggle-devtools shortcuts.
+- DevTools with F12, and the usual keys of a browser. On macOS, three titlebar buttons open the Pouch folder, reload the page and toggle DevTools.
 
 ## Install
 
@@ -74,7 +74,22 @@ On launch Pouch reads `hook.conf.toml` and opens every URL listed in `startup_ur
 - **macOS**: if `startup_urls` is empty Pouch pops a native prompt asking for a URL.
 - **Windows**: if `startup_urls` is empty Pouch says so and offers to open the folder with the file. Add an address, then start Pouch again.
 
-Press **F12** any time to open DevTools. On macOS, the right side of the title bar carries three shortcut buttons — reveal the Pouch data folder in Finder, reload from config (`Cmd+R`), toggle DevTools (`F12`) — and `Cmd+N` opens a "new window" prompt with a URL combobox that remembers recent destinations.
+Press **F12** any time to open DevTools. On macOS, three buttons on the right of the title bar reveal the Pouch data folder in Finder, reload the page and toggle DevTools.
+
+### Keys
+
+| | macOS | Windows |
+|---|---|---|
+| New window (asks for an address, remembers the last ones) | `Cmd+N` | – |
+| Reload the page | `Cmd+R` | `Ctrl+R`, `F5` |
+| Reload the page without the browser's cache | `Shift+Cmd+R` | `Ctrl+Shift+R`, `Ctrl+F5` |
+| Read `hook.conf.toml` again (restarts Pouch) | `Option+Cmd+R` | quit and start again |
+| Back, forward | `Cmd+[`, `Cmd+]` | `Alt+Left`, `Alt+Right` |
+| Zoom in, zoom out, actual size | `Cmd++`, `Cmd+-`, `Cmd+0` | `Ctrl++`, `Ctrl+-`, `Ctrl+0` |
+| DevTools | `F12` | `F12` |
+| Reveal the Pouch folder | `Shift+Cmd+O` | – |
+
+Up to version 2.1.3, `Cmd+R` restarted Pouch. If you want that back, or other keys: on macOS, every menu entry can get its own key in System Settings > Keyboard > Keyboard Shortcuts > App Shortcuts.
 
 Downloads go to your Downloads folder. On macOS the title bar shows how far they are, and a file is called `<name>.part` until it is complete.
 
@@ -84,7 +99,7 @@ Since v2.1.0, Pouch keeps its data in `%APPDATA%\Pouch\` instead of next to `pou
 
 ## Configuration
 
-Pouch reads a single TOML file on launch. On macOS, edit it and hit Reload (`Cmd+R`, or View → Reload from Config) to apply. On Windows, quit and relaunch to pick up changes.
+Pouch reads a single TOML file on launch. On macOS, edit it and choose View → Reload from Config (`Option+Cmd+R`) to apply it; that restarts Pouch. On Windows, quit and relaunch to pick up changes.
 
 | Platform | Path |
 |---|---|
@@ -150,7 +165,7 @@ Use the title bar's reveal-folder button (or `View → Reveal Pouch Folder`, `Cm
 
 ### Inject your own scripts
 
-Put a `.js` file anywhere under `inject/` and declare which URLs it runs on with a Tampermonkey-style header. Pouch scans `inject/` recursively at launch, so feel free to organize by host, by feature, or however you like — what decides the match is the `@match` line, not the folder name. Replace `example.com` below with the site you want to customize.
+Put a `.js` file anywhere under `inject/` and declare which URLs it runs on with a Tampermonkey-style header. Pouch looks through `inject/` with all its folders, so feel free to organize by host, by feature, or however you like — what decides the match is the `@match` line, not the folder name. Replace `example.com` below with the site you want to customize.
 
 ```js
 // ==UserScript==
@@ -163,6 +178,8 @@ Put a `.js` file anywhere under `inject/` and declare which URLs it runs on with
   // your tweaks here
 })();
 ```
+
+On macOS, reload the page (`Cmd+R`) to run what you have changed or added. On Windows, start Pouch again.
 
 Rules:
 

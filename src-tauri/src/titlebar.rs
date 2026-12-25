@@ -7,29 +7,26 @@
 //!      `View → Reveal Pouch Folder in Finder` (Cmd+Shift+O); both call
 //!      [`crate::util::reveal_pouch_folder`]. Process-global action — same
 //!      behaviour regardless of which window's button you click.
-//!   2. `arrow.clockwise` — Reload. Pairs with `View → Reload from Config`
-//!      (Cmd+R); both call [`crate::reload_from_config`], which starts Pouch
-//!      anew. Process-global action — same behaviour regardless of which window's
-//!      button you click.
+//!   2. `arrow.clockwise` — Reload the page of **this window**. Pairs with
+//!      `View → Reload Page` (Cmd+R), which is for the front window.
 //!   3. `wrench.and.screwdriver` / `wrench.and.screwdriver.fill` — Toggle
-//!      DevTools for **this window**. Pairs with the `View → Open DevTools`
+//!      DevTools for **this window**. Pairs with the `View → Toggle DevTools`
 //!      (F12) menubar entry, which targets the focused window. The button's
 //!      image swaps between the outlined symbol (DevTools currently closed)
 //!      and the filled symbol (DevTools currently open) so the icon doubles
-//!      as a state indicator. All three triggers (this button, F12, the
-//!      menubar entry) go through [`toggle_devtools`], which keeps the icon
-//!      in sync.
+//!      as a state indicator. WebKit tells [`show_devtools_state`] about it,
+//!      whichever way the inspector was opened or closed.
 //!
 //! # Per-window plumbing
 //!
-//! The DevTools button acts on the window it sits in. To avoid declaring a
+//! Two of the buttons act on the window they sit in. To avoid declaring a
 //! separate Objective-C class per window we give `ButtonHandler` a single
 //! `RefCell<String>` ivar holding the window label, and instantiate one handler
 //! per window at install time. The AppHandle is still shared (process-global)
 //! so we keep that in a thread local.
 //!
 //! `DEVTOOLS_BUTTONS` is a `HashMap<String, Retained<NSButton>>` keyed by
-//! window label so [`toggle_devtools`] can find the right button.
+//! window label so [`show_devtools_state`] can find the right button.
 
 use std::cell::OnceCell;
 use std::cell::RefCell;
@@ -48,6 +45,7 @@ use objc2_foundation::{
 };
 use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
 
+use crate::browse;
 use crate::util::reveal_pouch_folder;
 
 /// SF Symbol name used for the DevTools button when DevTools are **closed**
@@ -110,10 +108,9 @@ struct ButtonHandlerIvars {
 
 define_class!(
     /// NSObject subclass receiving the `revealFolder:` / `reload:` /
-    /// `toggleDevTools:` actions. The DevTools handler reads the
+    /// `toggleDevTools:` actions. The last two read the
     /// `ButtonHandlerIvars::label` ivar (via `self.ivars()`) to dispatch
-    /// into the right webview; reveal / reload are process-global and
-    /// ignore the ivar.
+    /// into the right webview; reveal is process-global and ignores the ivar.
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
     #[name = "PouchButtonHandler"]
@@ -134,46 +131,20 @@ define_class!(
             }
         }
 
-        /// `-reload:` — process-global; ignores the window label ivar.
-        /// Starts Pouch anew, see [`crate::reload_from_config`].
+        /// `-reload:` — per-window.
         #[unsafe(method(reload:))]
         fn reload(&self, _sender: Option<&AnyObject>) {
-            APP_HANDLE.with(|cell| {
-                if let Some(app) = cell.get() {
-                    crate::reload_from_config(app);
-                } else {
-                    tracing::warn!(
-                        target: "hook",
-                        "[titlebar] reload: AppHandle not initialised; skipping"
-                    );
-                }
-            });
+            if let Some(window) = self.window() {
+                browse::act(&window, browse::Action::Reload);
+            }
         }
 
-        /// `-toggleDevTools:` — per-window; reads the `label` ivar to
-        /// pick the right webview. Mirrors the `View → Open DevTools` (F12)
-        /// menubar entry, which targets the focused window.
+        /// `-toggleDevTools:` — per-window.
         #[unsafe(method(toggleDevTools:))]
         fn toggle_devtools(&self, _sender: Option<&AnyObject>) {
-            let label = self.ivars().label.borrow().clone();
-            APP_HANDLE.with(|cell| {
-                let Some(app) = cell.get() else {
-                    tracing::warn!(
-                        target: "hook",
-                        "[titlebar] toggleDevTools: AppHandle not initialised; skipping"
-                    );
-                    return;
-                };
-                let Some(window) = app.get_webview_window(&label) else {
-                    tracing::warn!(
-                        target: "hook",
-                        "[titlebar] toggleDevTools: webview {:?} not found",
-                        label
-                    );
-                    return;
-                };
+            if let Some(window) = self.window() {
                 toggle_devtools(&window);
-            });
+            }
         }
     }
 );
@@ -184,6 +155,16 @@ impl ButtonHandler {
             label: RefCell::new(label),
         });
         unsafe { msg_send![super(alloc), init] }
+    }
+
+    /// The window that the button is in.
+    fn window(&self) -> Option<WebviewWindow> {
+        let label = self.ivars().label.borrow();
+        let window = APP_HANDLE.with(|app| app.get()?.get_webview_window(&label));
+        if window.is_none() {
+            tracing::warn!(target: "hook", "[titlebar] there is no window {label:?}");
+        }
+        window
     }
 }
 
@@ -209,7 +190,7 @@ thread_local! {
     static APP_HANDLE: OnceCell<AppHandle> = const { OnceCell::new() };
 
     /// Per-window DevTools `NSButton` references so
-    /// [`update_devtools_button_image`] can swap the icon (outlined ↔ filled)
+    /// [`show_devtools_state`] can swap the icon (outlined ↔ filled)
     /// for the right window. Retained because we don't own a +1 from
     /// `add_devtools_button` (NSButton's host NSView retains it on
     /// `addSubview:`); we explicitly retain an extra reference for our own
@@ -282,8 +263,8 @@ fn install_on_ns_window(window: &NSWindow, mtm: MainThreadMarker, label: &str, l
         mtm,
         buttons_origin_x + BUTTON_W + BUTTON_SPACING,
         ns_string!("arrow.clockwise"),
-        ns_string!("Reload from Config"),
-        ns_string!("Reload from Config (Cmd+R)"),
+        ns_string!("Reload Page"),
+        ns_string!("Reload Page (Cmd+R)"),
         sel!(reload:),
     );
 
@@ -293,7 +274,7 @@ fn install_on_ns_window(window: &NSWindow, mtm: MainThreadMarker, label: &str, l
     // which is the same baseline the rest of this file already requires
     // (the existing "folder" symbol is also macOS-11-only). The filled
     // variant ("wrench.and.screwdriver.fill") is swapped in when DevTools
-    // are open — see [`update_devtools_button_image`].
+    // are open — see [`show_devtools_state`].
     add_devtools_button(
         &content,
         target_obj,
@@ -427,7 +408,7 @@ fn add_symbol_button(
 
 /// Build the DevTools toggle button (initial outlined symbol — DevTools start
 /// closed) and stash a `Retained` clone of it in `DEVTOOLS_BUTTONS` keyed by
-/// `label` so [`update_devtools_button_image`] can later swap its image.
+/// `label` so [`show_devtools_state`] can later swap its image.
 /// Wires the `toggleDevTools:` selector. Failures (SF Symbol unavailable on
 /// macOS < 11) are non-fatal — the menubar entry / F12 still toggle DevTools.
 fn add_devtools_button(
@@ -542,13 +523,11 @@ pub(crate) fn set_subtitle(app: &AppHandle, text: &str) {
 /// Open or close `window`'s inspector: for its titlebar button, F12 and the
 /// menu.
 pub fn toggle_devtools(window: &WebviewWindow) {
-    let open = !window.is_devtools_open();
-    if open {
-        window.open_devtools();
-    } else {
+    if window.is_devtools_open() {
         window.close_devtools();
+    } else {
+        window.open_devtools();
     }
-    update_devtools_button_image(window.label(), open);
 }
 
 /// Swap the DevTools button's image for `label` to reflect `is_open`, so that
@@ -556,7 +535,7 @@ pub fn toggle_devtools(window: &WebviewWindow) {
 /// when the button hasn't been installed (e.g. SF Symbol unavailable at boot,
 /// or `label` doesn't match any installed window) or when the requested symbol
 /// can't be resolved.
-fn update_devtools_button_image(label: &str, is_open: bool) {
+pub(crate) fn show_devtools_state(label: &str, is_open: bool) {
     let symbol_name = if is_open {
         DEVTOOLS_SYMBOL_OPEN
     } else {
@@ -569,7 +548,7 @@ fn update_devtools_button_image(label: &str, is_open: bool) {
     else {
         tracing::warn!(
             target: "hook",
-            "[titlebar] update_devtools_button_image: SF Symbol {:?} unavailable",
+            "[titlebar] show_devtools_state: SF Symbol {:?} unavailable",
             symbol_name
         );
         return;

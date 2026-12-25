@@ -27,7 +27,7 @@
 
 use std::path::{Path, PathBuf};
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::util::{pretty_path, user_data_path, UserDataKind};
 
@@ -108,63 +108,86 @@ pub(crate) const NEXT_DOCUMENT: &str = r#"(function () {
   }, { once: true });
 })();"#;
 
-/// The initialization scripts for every window.
-pub(crate) fn load() -> Vec<String> {
+/// What is in `inject/`.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Scripts {
+    /// The initialization scripts for every window.
+    pub(crate) sources: Vec<String>,
+    /// The files they are made from.
+    files: Vec<String>,
+    /// Files that are left out, and why.
+    skipped: Vec<(String, String)>,
+}
+
+impl Scripts {
+    /// Write to the log what became of each file.
+    pub(crate) fn log(&self) {
+        for file in &self.files {
+            info!(target: "hook", "[inject] loaded {file}");
+        }
+        for (file, reason) in &self.skipped {
+            warn!(target: "hook", "[inject] skipped {file}: {reason}");
+        }
+    }
+}
+
+pub(crate) fn load() -> Scripts {
     // A folder next to where Pouch was started is the last resort, as it is for
     // the config file.
     let usual = user_data_path(UserDataKind::Inject);
     let folder = usual.into_iter().chain([PathBuf::from("inject")]);
     match folder.into_iter().find(|folder| folder.is_dir()) {
         Some(folder) => scan(&folder),
-        None => Vec::new(),
+        None => Scripts::default(),
     }
 }
 
 /// Make scripts from the files in `folder`. They run in the order of their
 /// paths, which is the same on every system.
-fn scan(folder: &Path) -> Vec<String> {
-    info!(target: "hook", "[inject] scanning {}", pretty_path(folder).display());
+fn scan(folder: &Path) -> Scripts {
+    debug!(target: "hook", "[inject] scanning {}", pretty_path(folder).display());
+    let mut scripts = Scripts::default();
     let mut files = Vec::new();
-    find_files(folder, &mut files);
+    // The names in messages, with the same slashes on every system.
+    let place = |path: &Path| {
+        let place = path.strip_prefix(folder).unwrap_or(path);
+        if place.as_os_str().is_empty() {
+            return "inject".to_owned();
+        }
+        place.display().to_string().replace('\\', "/")
+    };
+    find_files(folder, &mut files, &mut |path, reason| {
+        scripts.skipped.push((place(path), reason));
+    });
     files.sort();
-    files
-        .iter()
-        .filter_map(|file| {
-            let place = file.strip_prefix(folder).unwrap_or(file).display();
-            let place = place.to_string().replace('\\', "/");
-            let text = std::fs::read_to_string(file).map_err(|e| e.to_string());
-            match text.and_then(|text| script(&place, &text)) {
-                Ok(script) => {
-                    info!(target: "hook", "[inject] loaded {place}");
-                    Some(script)
-                }
-                Err(reason) => {
-                    warn!(target: "hook", "[inject] skipped {place}: {reason}");
-                    None
-                }
+    for file in files {
+        let place = place(&file);
+        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string());
+        match text.and_then(|text| script(&place, &text)) {
+            Ok(source) => {
+                scripts.sources.push(source);
+                scripts.files.push(place);
             }
-        })
-        .collect()
+            Err(reason) => scripts.skipped.push((place, reason)),
+        }
+    }
+    scripts
 }
 
 /// Collect the `.js` files in `folder` and the folders below it, so that scripts
 /// can be sorted by site or by project. Links to folders are left out: one that
-/// leads back up would never end.
-fn find_files(folder: &Path, files: &mut Vec<PathBuf>) {
+/// leads back up would never end. `skip` hears of what is left out, and why.
+fn find_files(folder: &Path, files: &mut Vec<PathBuf>, skip: &mut impl FnMut(&Path, String)) {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(e) => {
-            warn!(target: "hook", "[inject] skipped {}: {e}", pretty_path(folder).display());
-            return;
-        }
+        Err(e) => return skip(folder, e.to_string()),
     };
     for path in entries.flatten().map(|entry| entry.path()) {
         if path.is_dir() {
             if path.is_symlink() {
-                let path = pretty_path(&path);
-                warn!(target: "hook", "[inject] skipped {}: a link to a folder", path.display());
+                skip(&path, "it is a link to a folder".into());
             } else {
-                find_files(&path, files);
+                find_files(&path, files, skip);
             }
         } else if path
             .extension()
@@ -536,6 +559,10 @@ mod tests {
         assert!(script.contains(r#"("a\"b\\c", true, [], [], function () {"#));
     }
 
+    fn names(skipped: &[(String, String)]) -> Vec<&str> {
+        skipped.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
     #[test]
     fn scripts_are_found_in_all_folders_and_run_in_order() {
         let folder = tempfile::tempdir().expect("a folder");
@@ -553,12 +580,13 @@ mod tests {
         write("not text.js", "");
         std::fs::write(folder.path().join("not text.js"), [0xff, 0xfe]).expect("a file");
         let scripts = scan(folder.path());
-        let places: Vec<&str> = scripts
-            .iter()
-            .filter_map(|script| script.split_once("sourceURL=inject/"))
-            .filter_map(|(_, rest)| rest.lines().next())
-            .collect();
-        assert_eq!(places, ["a/B.JS", "a/deep/c.js", "b.js", "c.user.js"]);
+        assert_eq!(
+            scripts.files,
+            ["a/B.JS", "a/deep/c.js", "b.js", "c.user.js"]
+        );
+        assert_eq!(scripts.sources.len(), 4);
+        assert!(scripts.sources[1].contains("sourceURL=inject/a/deep/c.js\n"));
+        assert_eq!(names(&scripts.skipped), ["no header.js", "not text.js"]);
     }
 
     #[cfg(unix)]
@@ -573,7 +601,11 @@ mod tests {
         symlink("../mine.js", inject.join("linked.js")).expect("a link");
         symlink("..", inject.join("up")).expect("a link");
         symlink("nowhere", inject.join("broken.js")).expect("a link");
-        assert_eq!(scan(&inject).len(), 1);
+        let scripts = scan(&inject);
+        assert_eq!(scripts.files, ["linked.js"]);
+        let mut skipped = names(&scripts.skipped);
+        skipped.sort_unstable();
+        assert_eq!(skipped, ["broken.js", "up"]);
     }
 
     #[cfg(unix)]
@@ -589,7 +621,8 @@ mod tests {
         allow(0o000).expect("a locked folder");
         let scripts = scan(folder.path());
         allow(0o700).expect("an open folder");
-        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts.files, ["a.js"]);
+        assert_eq!(names(&scripts.skipped), ["locked"]);
     }
 
     #[test]

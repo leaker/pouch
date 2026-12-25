@@ -7,6 +7,7 @@
 //!   accept it. See [`crate::challenge`].
 //! - **Pages that do not load.** wry's navigation delegate hears only of those
 //!   that do, so the window would wait for the others for ever.
+//! - **The inspector's button.** It shows whether the inspector is open.
 //! - **Page dialogs.** wry's UI delegate has none, so `alert()` shows nothing,
 //!   `confirm()` is always false and `prompt()` always null.
 //! - **`window.close()` and `window.focus()`.** The same delegate ignores them.
@@ -21,6 +22,8 @@
 //!   "copy" where WebKit answered "not here". AppKit then delivers the drop
 //!   anyway and WebKit loads the dropped file or link in place of the page.
 //! - **Downloads.** See [`crate::downloads`].
+//! - **Scripts.** Pages get those from `inject/` as they are when a page is
+//!   loaded again, and none of those that Tauri and wry have for their own apps.
 //!
 //! All of it still applies to wry's dev branch as of December 2026. Windows
 //! needs none of this: WebView2 has its own dialogs, closes windows, and opens
@@ -29,17 +32,23 @@
 use std::sync::OnceLock;
 
 use block2::Block;
-use objc2::runtime::{AnyObject, Bool, Sel};
+use objc2::runtime::{AnyObject, Bool, Imp, Sel};
 use objc2::{class, sel, MainThreadOnly};
 use objc2_app_kit::NSTextField;
 use objc2_foundation::{ns_string, NSError, NSPoint, NSRect, NSSize, NSString};
-use objc2_web_kit::{WKFrameInfo, WKWebView};
+use objc2_web_kit::{
+    WKFrameInfo, WKNavigationAction, WKNavigationActionPolicy, WKNavigationType,
+    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
-use crate::{alert, challenge, downloads, failed_page, objc, window};
+use crate::{alert, challenge, downloads, failed_page, objc, titlebar, window};
 
 /// Set with the first window.
 static APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// wry's own [`decide`].
+static WRY_DECIDES: OnceLock<Imp> = OnceLock::new();
 
 /// Fill the gaps. Call it for every new window: the first call changes the
 /// classes, which later windows share.
@@ -77,6 +86,15 @@ fn complete_navigation_delegate(view: &WKWebView) {
             challenge::from_page as *const (),
             c"v@:@@@?",
         );
+        let wry_decides = objc::set_method(
+            class,
+            sel!(webView:decidePolicyForNavigationAction:decisionHandler:),
+            decide as *const (),
+            c"v@:@@@?",
+        );
+        if let Some(wry_decides) = wry_decides {
+            WRY_DECIDES.get_or_init(|| wry_decides);
+        }
         objc::add_method(
             class,
             sel!(webView:didStartProvisionalNavigation:),
@@ -135,8 +153,8 @@ fn complete_ui_delegate(view: &WKWebView) {
             did_close as *const (),
             c"v@:@",
         );
-        // These two are not in the public protocol; WebKit has no other way to
-        // ask for them.
+        // The methods with an underscore are not in the public protocol; WebKit
+        // has no other way to ask for them.
         objc::add_method(class, sel!(_focusWebView:), focus as *const (), c"v@:@");
         objc::add_method(
             class,
@@ -144,8 +162,88 @@ fn complete_ui_delegate(view: &WKWebView) {
             window_frame as *const (),
             c"v@:@@?",
         );
+        // The inspector opens and closes in ways that Pouch has no part in, such
+        // as "Inspect Element" and its own close button.
+        objc::add_method(
+            class,
+            sel!(_webView:didAttachLocalInspector:),
+            inspector_opened as *const (),
+            c"v@:@@",
+        );
+        objc::add_method(
+            class,
+            sel!(_webView:willCloseLocalInspector:),
+            inspector_closes as *const (),
+            c"v@:@@",
+        );
         // WebKit asks a delegate what it implements only when it is set.
         view.setUIDelegate(Some(&delegate));
+    }
+}
+
+/// A page wants to go somewhere, or the user wants it to.
+extern "C-unwind" fn decide(
+    this: &AnyObject,
+    selector: Sel,
+    view: &WKWebView,
+    action: &WKNavigationAction,
+    reply: &Block<dyn Fn(WKNavigationActionPolicy)>,
+) {
+    // SAFETY: plain getters of live objects.
+    let is_reload = unsafe {
+        action.navigationType() == WKNavigationType::Reload
+            && action
+                .targetFrame()
+                .is_some_and(|frame| frame.isMainFrame())
+    };
+    if let Some(app) = APP.get().filter(|_| is_reload) {
+        window::refresh_scripts(app);
+    }
+
+    type Decide = unsafe extern "C-unwind" fn(
+        &AnyObject,
+        Sel,
+        &WKWebView,
+        &WKNavigationAction,
+        &Block<dyn Fn(WKNavigationActionPolicy)>,
+    );
+    match WRY_DECIDES.get() {
+        // SAFETY: it was there for this selector, so it takes the same.
+        Some(wry) => unsafe {
+            std::mem::transmute::<Imp, Decide>(*wry)(this, selector, view, action, reply);
+        },
+        None => reply.call((WKNavigationActionPolicy::Allow,)),
+    }
+}
+
+/// From the next page on, run `sources` in every document of `window`, and
+/// nothing else. That takes away what Tauri and wry have put there for apps with
+/// a front-end of their own: in web sites it breaks `window.print()` and leaves
+/// names behind that a page can see. A popup shares its scripts with the window
+/// it was opened from.
+pub(crate) fn set_scripts(window: &WebviewWindow, sources: Vec<String>) {
+    let result = window.with_webview(move |webview| {
+        // SAFETY: `controller()` is this window's live WKUserContentController,
+        // and Tauri runs the closure on the main thread.
+        let controller = unsafe { &*webview.controller().cast::<WKUserContentController>() };
+        // SAFETY: plain calls of a live object on the main thread.
+        unsafe { controller.removeAllUserScripts() };
+        for source in sources {
+            let script = WKUserScript::alloc(controller.mtm());
+            // SAFETY: as above.
+            unsafe {
+                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                    script,
+                    &NSString::from_str(&source),
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    false,
+                );
+                controller.addUserScript(&script);
+            }
+        }
+    });
+    if let Err(e) = result {
+        tracing::warn!(target: "hook", "[window] {}: no scripts: {e}", window.label());
     }
 }
 
@@ -270,6 +368,20 @@ extern "C-unwind" fn window_frame(
 ) {
     let window = view.window();
     reply.call((window.map_or(NSRect::ZERO, |window| window.frame()),));
+}
+
+extern "C-unwind" fn inspector_opened(_: &AnyObject, _: Sel, view: &WKWebView, _: &AnyObject) {
+    show_inspector_state(view, true);
+}
+
+extern "C-unwind" fn inspector_closes(_: &AnyObject, _: Sel, view: &WKWebView, _: &AnyObject) {
+    show_inspector_state(view, false);
+}
+
+fn show_inspector_state(view: &WKWebView, is_open: bool) {
+    if let Some(window) = APP.get().and_then(|app| window::of(app, view)) {
+        titlebar::show_devtools_state(window.label(), is_open);
+    }
 }
 
 /// Show a page's message on its window. The page stands still until `answer` is

@@ -28,7 +28,8 @@ pub(crate) unsafe fn add_method(
     }
 }
 
-/// Give `class` a method, in the place of the one that it may have.
+/// Give `class` a method, in the place of the one that it may have. That one is
+/// returned.
 ///
 /// # Safety
 ///
@@ -38,10 +39,10 @@ pub(crate) unsafe fn set_method(
     selector: Sel,
     function: *const (),
     types: &CStr,
-) {
+) -> Option<Imp> {
     // SAFETY: a function pointer, as the caller promises.
     let implementation = unsafe { std::mem::transmute::<*const (), Imp>(function) };
     let class = std::ptr::from_ref(class).cast_mut();
     // SAFETY: a registered class; the runtime does its own locking.
-    unsafe { class_replaceMethod(class, selector, implementation, types.as_ptr()) };
+    unsafe { class_replaceMethod(class, selector, implementation, types.as_ptr()) }
 }
