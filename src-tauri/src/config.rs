@@ -195,11 +195,14 @@ impl Reader {
             // Everything below [updater] belongs to it, up to the end of the
             // file, where one would add a setting.
             (true, "startup_urls" | "window_dimensions" | "service_workers" | "ignore_urls") => {
-                "Move this up, above the line [updater]."
+                "Move this up, above the line [updater].".into()
             }
-            (false, "auto_check") => "Move this down, below the line [updater].",
-            (false, "updater") => "Write auto_check = false below a line [updater].",
-            _ => "Pouch has no such setting.",
+            (false, "auto_check") => "Move this down, below the line [updater].".into(),
+            (false, "updater") => "Write auto_check = false below a line [updater].".into(),
+            _ => match similar_setting(name) {
+                Some(similar) => format!("Pouch has no such setting. Do you mean {similar}?"),
+                None => "Pouch has no such setting.".into(),
+            },
         };
         self.problems.push((place, format!(", {name}: {problem}")));
     }
@@ -247,6 +250,36 @@ impl Reader {
             .filter_map(|entry| self.value(name, entry, &read))
             .collect()
     }
+}
+
+/// The setting that the user means by `name`, if that is a slip of the pen.
+fn similar_setting(name: &str) -> Option<&'static str> {
+    const SETTINGS: [&str; 6] = [
+        "startup_urls",
+        "window_dimensions",
+        "service_workers",
+        "ignore_urls",
+        "updater",
+        "auto_check",
+    ];
+    let slips = |setting: &&str| edits(&name.to_lowercase(), setting);
+    let best = SETTINGS.into_iter().min_by_key(slips)?;
+    (slips(&best) <= 3).then_some(best)
+}
+
+/// How many letters to add, remove or replace to get from `a` to `b`
+/// (Levenshtein).
+fn edits(a: &str, b: &str) -> usize {
+    let mut row: Vec<usize> = (0..=b.chars().count()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.chars().enumerate() {
+            let replaced = diagonal + usize::from(x != y);
+            diagonal = row[j + 1];
+            row[j + 1] = replaced.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.chars().count()]
 }
 
 fn startup_url(value: &DeValue) -> Result<Url, String> {
@@ -441,7 +474,7 @@ mod tests {
             ),
             (
                 "startup_url = \"b.example\"",
-                ", startup_url: Pouch has no such setting.",
+                ", startup_url: Pouch has no such setting. Do you mean startup_urls?",
             ),
             (
                 "auto_check = true",
@@ -534,6 +567,27 @@ mod tests {
             assert_eq!(config.problems.len(), 1, "{text}: {:?}", config.problems);
             assert!(config.problems[0].starts_with("Line 1: "));
         }
+    }
+
+    #[test]
+    fn a_slip_of_the_pen_is_recognised() {
+        for (name, setting) in [
+            ("startup_url", Some("startup_urls")),
+            ("startupUrls", Some("startup_urls")),
+            ("window-dimension", Some("window_dimensions")),
+            ("autocheck", Some("auto_check")),
+            ("theme", None),
+            ("user_agent", None),
+        ] {
+            assert_eq!(similar_setting(name), setting, "{name}");
+        }
+        assert_eq!(edits("kitten", "sitting"), 3);
+        assert_eq!(edits("", "abc"), 3);
+        let config = Config::read("startup_url = []");
+        assert_eq!(
+            config.problems,
+            ["Line 1, startup_url: Pouch has no such setting. Do you mean startup_urls?"]
+        );
     }
 
     #[test]
