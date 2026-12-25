@@ -313,6 +313,10 @@ impl Downloads {
             .map_or(200, NSHTTPURLResponse::statusCode);
         if status >= 400 {
             self.take(download);
+            // What was suggested is a name for the server's error message.
+            let asked = response.URL().and_then(|url| url.lastPathComponent());
+            let asked = asked.map(|name| file_name(&name.to_string()));
+            let name = asked.as_deref().filter(|name| *name != "/").unwrap_or(name);
             let meaning = NSHTTPURLResponse::localizedStringForStatusCode(status);
             self.tell_failure(name, format!("The server answered {status} ({meaning})."));
             return None;
