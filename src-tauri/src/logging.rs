@@ -1,11 +1,21 @@
 //! What Pouch logs, and where to.
 
-use tracing_subscriber::{fmt::time::LocalTime, EnvFilter};
+mod file;
+
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::fmt::{self, time::LocalTime};
+use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+use tracing_subscriber::util::SubscriberInitExt as _;
+use tracing_subscriber::EnvFilter;
+
+/// The target of entries about every single file. They would fill the log file
+/// in no time.
+pub(crate) const TRAFFIC: &str = "hook::traffic";
 
 const DEFAULT_APP_LOG_FILTER: &str = "hook=info,pouch_lib=info,pouch=info";
 const APP_LOG_TARGETS: &[&str] = &["hook", "pouch_lib", "pouch"];
 
-/// Start the log, with panics in it.
+/// Start the log on the terminal and in `logs/pouch.log`, with panics in it.
 ///
 /// Reads `TAURI_HOOK_LOG` (application targets only) and falls back to
 /// `hook=info,pouch_lib=info,pouch=info`. Set `POUCH_LOG_FILTER` for a raw
@@ -13,13 +23,28 @@ const APP_LOG_TARGETS: &[&str] = &["hook", "pouch_lib", "pouch"];
 /// `try_init` so a host application that already installed a subscriber
 /// (tests, embedding) doesn't panic.
 pub(crate) fn start() {
-    let _ = tracing_subscriber::fmt()
-        .with_timer(LocalTime::new(time::macros::format_description!(
-            "[year]-[month]-[day] [hour]:[minute]:[second]"
-        )))
-        .with_env_filter(tracing_filter_from_env())
+    let timer = LocalTime::new(time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second]"
+    ));
+    let (file, no_file) = match file::LogFile::create() {
+        Ok(file) => (Some(file), None),
+        Err(e) => (None, Some(e)),
+    };
+    let file = file.map(|file| {
+        let layer = fmt::layer().with_ansi(false).with_writer(file);
+        layer
+            .with_timer(timer.clone())
+            .with_filter(filter_fn(|entry| entry.target() != TRAFFIC))
+    });
+    let _ = tracing_subscriber::registry()
+        .with(tracing_filter_from_env())
+        .with(fmt::layer().with_timer(timer))
+        .with(file)
         .try_init();
     install_panic_hook();
+    if let Some(e) = no_file {
+        tracing::warn!(target: "hook", "[log] there is no log file: {e}");
+    }
 }
 
 fn tracing_filter_from_env() -> EnvFilter {

@@ -65,7 +65,13 @@ rfd = { version = "0.18", default-features = false, features = ["common-controls
 # Copies `scoop update pouch` to the clipboard from the update notice.
 arboard = { version = "3", default-features = false }
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.62", features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+] }
 
 # macOS-specific deps.
 [target.'cfg(target_os = "macos")'.dependencies]

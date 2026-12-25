@@ -22,6 +22,7 @@ use super::sites::{self, Answer, Body};
 use crate::cache_store::{Cache, Metadata};
 use crate::failed_page;
 use crate::hook::policy;
+use crate::logging::TRAFFIC;
 
 /// Lists every request that a file answered.
 static LOG_HITS: LazyLock<bool> = LazyLock::new(|| {
@@ -55,7 +56,7 @@ impl Proxy {
             });
             if let Ok(Some(answer)) = answer.await {
                 if *LOG_HITS {
-                    info!(target: "hook", "[mitm] HIT {url}");
+                    info!(target: TRAFFIC, "[mitm] HIT {url}");
                 }
                 return answer.map(sites::full);
             }
@@ -71,7 +72,7 @@ impl Proxy {
             return unexplained(&uri, res.headers(), res.status());
         }
         if sent.elapsed() > *SLOW {
-            warn!(target: "hook", "[mitm] {} ms until the answer from {url}", sent.elapsed().as_millis());
+            warn!(target: TRAFFIC, "[mitm] {} ms until the answer from {url}", sent.elapsed().as_millis());
         }
         let Some(request) = request else {
             return res.map(BodyExt::boxed_unsync);

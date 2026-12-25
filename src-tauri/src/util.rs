@@ -12,6 +12,8 @@ pub(crate) enum UserDataKind {
     Overrides,
     /// The config file.
     Config,
+    /// What Pouch writes about itself.
+    Logs,
 }
 
 impl UserDataKind {
@@ -20,6 +22,7 @@ impl UserDataKind {
             UserDataKind::Inject => "inject",
             UserDataKind::Overrides => "overrides",
             UserDataKind::Config => "hook.conf.toml",
+            UserDataKind::Logs => "logs",
         }
     }
 }

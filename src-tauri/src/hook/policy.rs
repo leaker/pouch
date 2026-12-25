@@ -16,6 +16,7 @@ use url::{Host, Url};
 
 use crate::cache_store::{self, Cache, CacheKey, Metadata, Stored, WriteOutcome};
 use crate::hook::ignore_filter;
+use crate::logging::TRAFFIC;
 
 /// The largest body that is saved.
 pub const MAX_BODY: u64 = 512 * 1024 * 1024;
@@ -279,7 +280,7 @@ impl Request {
         }
         match cache.write(&self.key, body, metadata) {
             Ok(WriteOutcome::Stored) => {
-                info!(target: "hook", "saved {} ({} bytes)", self.key, body.len());
+                info!(target: TRAFFIC, "saved {} ({} bytes)", self.key, body.len());
             }
             Ok(WriteOutcome::KeptExisting) => {
                 debug!(target: "hook", "not saved (there is a file): {}", self.key);
