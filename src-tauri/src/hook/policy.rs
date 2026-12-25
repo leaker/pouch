@@ -74,7 +74,7 @@ impl Request {
         let key = CacheKey::from_url(url)
             .inspect_err(|e| debug!(target: "hook", "left alone ({e}): {url}"))
             .ok()?;
-        if is_this_computer(key.url()) || ignore_filter::is_ignored(key.url().as_str()) {
+        if is_this_computer(key.url()) || ignore_filter::is_ignored(key.url()) {
             return None;
         }
         Some(Self {
@@ -298,7 +298,7 @@ pub fn single_use(response: &HeaderMap) -> Option<&'static str> {
 
 /// Whether any `Cache-Control` line contains `wanted`, which is either a name
 /// (`private`) or a name with a value (`max-age=0`).
-fn has_directive(headers: &HeaderMap, wanted: &str) -> bool {
+pub fn has_directive(headers: &HeaderMap, wanted: &str) -> bool {
     tokens(headers, header::CACHE_CONTROL).any(|token| {
         let token = token.replace([' ', '"'], "");
         token == wanted || token.split('=').next() == Some(wanted)

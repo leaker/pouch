@@ -257,78 +257,6 @@ fn short_query_hash(query: &str) -> String {
     format!("{:08x}", full as u32)
 }
 
-/// Decision returned by [`should_cache`] for a given response Cache-Control
-/// header. Used by upstream callers (in `policy.rs`) to skip the disk write
-/// for opt-out responses while still serving the freshly-fetched bytes to
-/// the webview.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CachePolicy {
-    /// Persist the body + sidecar to disk. The default for a normal 200
-    /// response with no Cache-Control restrictions.
-    Store,
-    /// Skip the disk write and serve the response straight to the webview.
-    /// Logged once per response so the user can see why a particular URL
-    /// never appears in `overrides/`.
-    Skip { reason: &'static str },
-}
-
-/// Inspect a response's Cache-Control header and decide whether to persist
-/// the body. We honour the conservative subset of [RFC 7234] that pouch can
-/// implement without a freshness clock:
-///
-/// - `no-store` — never write to disk, never read from disk
-/// - `no-cache` — read requires revalidation; we don't support conditional
-///   GET (see `http_fetcher::STRIPPED_REQUEST_HEADERS`), so the safe choice
-///   is to skip the write entirely
-/// - `private` — pouch is single-user but we treat it as opt-out anyway
-/// - `max-age=0`, `s-maxage=0` — already-stale on arrival, never persist
-///
-/// Not yet implemented (cost > benefit for pouch's offline-cache use case):
-/// - `Pragma: no-cache` (HTTP/1.0 compat) — modern servers ship Cache-Control
-/// - `Expires: 0` / past Expires — needs date parsing + a clock
-/// - `max-age` countdown / staleness tracking — pouch is "cache forever
-///   until the user wipes overrides/", not a freshness-aware cache
-///
-/// [RFC 7234]: https://datatracker.ietf.org/doc/html/rfc7234#section-5.2
-pub fn should_cache(cache_control: Option<&str>) -> CachePolicy {
-    let Some(raw) = cache_control else {
-        return CachePolicy::Store;
-    };
-
-    // Tokenise on commas (top-level Cache-Control directives are
-    // comma-separated; the trailing `=value` is optional).
-    for token in raw.split(',') {
-        let directive = token.trim();
-        if directive.is_empty() {
-            continue;
-        }
-        let lower_directive = directive.to_ascii_lowercase();
-        let (name, value) = match lower_directive.split_once('=') {
-            Some((n, v)) => (n.trim(), Some(v.trim().trim_matches('"'))),
-            None => (lower_directive.as_str(), None),
-        };
-
-        match name {
-            "no-store" => return CachePolicy::Skip { reason: "no-store" },
-            "no-cache" => return CachePolicy::Skip { reason: "no-cache" },
-            "private" => return CachePolicy::Skip { reason: "private" },
-            "max-age" | "s-maxage" => {
-                if matches!(value, Some("0")) {
-                    return CachePolicy::Skip {
-                        reason: if name == "max-age" {
-                            "max-age=0"
-                        } else {
-                            "s-maxage=0"
-                        },
-                    };
-                }
-            }
-            _ => {}
-        }
-    }
-    CachePolicy::Store
-}
-
 /// What the sidecar holds. No field is required: older versions did not write
 /// all of them, and users can write a sidecar for a file of their own.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1083,28 +1011,5 @@ mod tests {
                 .count(),
             2
         );
-    }
-
-    // --- Cache-Control ----------------------------------------------------
-
-    #[test]
-    fn cache_control_decides_what_is_stored() {
-        for stored in [None, Some("public"), Some("max-age=300")] {
-            assert_eq!(should_cache(stored), CachePolicy::Store, "{stored:?}");
-        }
-        for (header, reason) in [
-            ("no-store", "no-store"),
-            ("No-Store", "no-store"),
-            ("private, max-age=300", "private"),
-            ("no-cache", "no-cache"),
-            ("max-age=0", "max-age=0"),
-            ("s-maxage=0", "s-maxage=0"),
-        ] {
-            assert_eq!(
-                should_cache(Some(header)),
-                CachePolicy::Skip { reason },
-                "{header}"
-            );
-        }
     }
 }

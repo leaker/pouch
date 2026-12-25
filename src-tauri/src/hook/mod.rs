@@ -1,15 +1,10 @@
-//! Native webview interception hook.
+//! What happens to the requests of the web views.
 //!
-//! - `policy` is the platform-agnostic decision logic used by the Windows
-//!   `WebResourceRequested` interceptor.
-//! - `platform` cfg-dispatches per-OS install hooks (Windows attaches the
-//!   WebView2 handler; macOS is a no-op since the MITM proxy now handles
-//!   every interception responsibility — see `crate::mitm`).
-//! - `ignore_filter` is shared between the policy layer (Windows) and the
-//!   MITM handler (macOS).
+//! - `policy` has the rules for what a file answers and what is saved.
+//! - `ignore_filter` has the addresses that the user excluded.
+//! - `platform` connects both to the web view on Windows. On macOS the proxy
+//!   does that; see `crate::mitm`.
 
 pub mod ignore_filter;
 pub mod platform;
 pub mod policy;
-pub mod protocol_bypass;
-pub mod websocket;

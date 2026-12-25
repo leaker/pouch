@@ -1,38 +1,24 @@
-//! Config-driven ignoreUrls blacklist applied to the **original** URL after
-//! `url_resolver::resolve`. Matched URLs bypass the cache and stream straight
-//! through `http_fetcher`.
+//! The `ignore_urls` of `hook.conf.toml`: addresses that Pouch leaves alone.
+//! Their files neither answer nor get saved.
 //!
-//! Rules are loaded from `hook.conf.toml`'s `ignore_urls` field via
-//! [`set_matchers`]; this module ships **no** built-in defaults. If the field
-//! is missing, empty, or [`set_matchers`] is never called, [`is_ignored`]
-//! simply returns `false` for every URL.
+//! The name of the field says how an entry is compared:
 //!
-//! [`set_matchers`] is an *atomic replace* — calling it again at runtime (the
-//! Reload code path swaps in a freshly-compiled rule set) overwrites the
-//! previous matcher list under a short write-lock window without restarting
-//! the process.
+//! | Field          | Compared with     | `*` stands for           |
+//! |----------------|-------------------|--------------------------|
+//! | `suffix`       | host              | (it covers all subdomains) |
+//! | `wildcard`     | host              | anything without a dot   |
+//! | `url_wildcard` | the whole address | anything                 |
+//! | `url_regex`    | any part of the address | (a regular expression) |
 //!
-//! # Schema
-//!
-//! Each entry is **one** of four shapes — the field name carries the semantic
-//! tag (no magic prefix strings):
-//!
-//! | Field            | Match domain | Semantics                                                                          |
-//! |------------------|--------------|------------------------------------------------------------------------------------|
-//! | `suffix`         | host         | Host suffix, includes the apex itself plus any subdomain (`gstatic.com` matches `gstatic.com` and `fonts.gstatic.com`). |
-//! | `wildcard`       | host         | Host glob; `*` matches a single label segment (does **not** cross `.`). `*.google.com` matches `fonts.google.com` but not `google.com`. |
-//! | `url_wildcard`   | full URL     | URL glob; `*` matches any characters (including `/`). All other regex meta is escaped. Auto-anchored.              |
-//! | `url_regex`      | full URL     | Raw `regex::Regex` against the full URL. **Not** auto-anchored — caller controls `^` / `$`.                        |
-//!
-//! `comment` is documentation-only and unused at runtime. Host comparisons
-//! parse the URL via the `url` crate so scheme / port / path / userinfo / IPv6
-//! brackets are handled correctly.
+//! Addresses are compared in their normal form: the host in lower case, no
+//! default port and no `#fragment`.
 
 use std::sync::RwLock;
 
 use regex::Regex;
 use serde::Deserialize;
 use tracing::warn;
+use url::Url;
 
 /// On-disk schema for a single entry in `hook.conf.toml`'s `ignore_urls`
 /// array. Untagged: the present field name selects the variant. Each variant
@@ -58,7 +44,7 @@ pub enum IgnoreEntry {
         #[allow(dead_code)]
         comment: Option<String>,
     },
-    /// URL glob; `*` matches non-`/` runs. Auto-anchored.
+    /// URL glob; `*` matches anything, `/` included. Auto-anchored.
     UrlWildcard {
         url_wildcard: String,
         #[serde(default)]
@@ -237,44 +223,33 @@ pub fn set_matchers(entries: &[IgnoreEntry]) {
 }
 
 impl IgnoreMatcher {
-    /// Test a single matcher against a URL. The caller passes a pre-parsed
-    /// lowercased `host` so the hot path parses each URL at most once across
-    /// the whole matcher list. `host` may be `None` if the URL failed to
-    /// parse — host-domain matchers then return `false`.
-    pub fn matches(&self, url: &str, host: Option<&str>) -> bool {
+    fn matches(&self, url: &Url) -> bool {
+        let host = url.host_str().unwrap_or_default();
         match self {
-            IgnoreMatcher::HostSuffix(suffix) => {
-                let Some(h) = host else { return false };
-                h == suffix
-                    || (h.len() > suffix.len()
-                        && h.ends_with(suffix.as_str())
-                        && h.as_bytes()[h.len() - suffix.len() - 1] == b'.')
-            }
-            IgnoreMatcher::HostRegex(re) => host.is_some_and(|h| re.is_match(h)),
-            IgnoreMatcher::UrlRegex(re) => re.is_match(url),
+            IgnoreMatcher::HostSuffix(suffix) => host
+                .strip_suffix(suffix.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.')),
+            IgnoreMatcher::HostRegex(re) => re.is_match(host),
+            IgnoreMatcher::UrlRegex(re) => re.is_match(url.as_str()),
         }
     }
 }
 
-/// Returns `true` when `original_url` matches any installed ignore rule.
-/// Returns `false` if no matchers were installed (config absent / empty), or
-/// if the read lock is poisoned (fail-open — better to leak through one
-/// request than to flap into "everything ignored" because a writer panicked).
-pub fn is_ignored(original_url: &str) -> bool {
-    let matchers = match IGNORE_MATCHERS.read() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
-    if matchers.is_empty() {
-        return false;
-    }
+/// Whether the user listed this address. Without a list, or if the lock is
+/// poisoned, none is.
+pub fn is_ignored(url: &Url) -> bool {
+    IGNORE_MATCHERS
+        .read()
+        .is_ok_and(|matchers| matchers.iter().any(|matcher| matcher.matches(url)))
+}
 
-    let host = url::Url::parse(original_url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-    matchers
-        .iter()
-        .any(|m| m.matches(original_url, host.as_deref()))
+/// The current rules as a text that changes when they do.
+#[cfg(target_os = "macos")]
+pub fn fingerprint() -> String {
+    IGNORE_MATCHERS
+        .read()
+        .map(|matchers| format!("{matchers:?}"))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -292,14 +267,8 @@ mod tests {
             .expect("compile produced no matcher")
     }
 
-    fn host_of(url: &str) -> Option<String> {
-        url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-    }
-
-    fn hits(m: &IgnoreMatcher, url: &str) -> bool {
-        m.matches(url, host_of(url).as_deref())
+    fn hits(matcher: &IgnoreMatcher, url: &str) -> bool {
+        matcher.matches(&Url::parse(url).unwrap())
     }
 
     // --- suffix --------------------------------------------------------------
@@ -405,13 +374,22 @@ mod tests {
     }
 
     #[test]
-    fn url_wildcard_requires_path_prefix() {
-        // `*` is greedy across `/`, but the literal `/` before `*` still has
-        // to be present — auto-anchored at both ends.
-        assert!(!hits(
-            &matcher(r#"{"url_wildcard":"https://ipecho.io/*"}"#),
-            "https://ipecho.io"
-        ));
+    fn url_wildcard_covers_the_whole_address() {
+        let site = matcher(r#"{"url_wildcard":"https://ipecho.io/*"}"#);
+        assert!(hits(&site, "https://ipecho.io"));
+        assert!(!hits(&site, "http://ipecho.io/"));
+        let folder = matcher(r#"{"url_wildcard":"https://ipecho.io/tools/*"}"#);
+        assert!(hits(&folder, "https://ipecho.io/tools/"));
+        assert!(!hits(&folder, "https://ipecho.io/tools"));
+        assert!(!hits(&folder, "https://ipecho.io/old/tools/a"));
+    }
+
+    /// The proxy sees every address with its port.
+    #[test]
+    fn url_rules_do_not_see_the_usual_port() {
+        let rule = matcher(r#"{"url_regex":"^https://example\\.com/$"}"#);
+        assert!(hits(&rule, "https://example.com:443/"));
+        assert!(!hits(&rule, "https://example.com:8443/"));
     }
 
     // --- url_regex -----------------------------------------------------------

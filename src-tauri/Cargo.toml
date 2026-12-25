@@ -91,6 +91,8 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
     "WKSecurityOrigin",
     "WKUIDelegate",
     "WKWebView",
+    "WKWebsiteDataRecord",
+    "WKWebsiteDataStore",
     "block2",
     "objc2-app-kit",
 ] }

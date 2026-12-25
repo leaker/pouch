@@ -17,6 +17,7 @@ mod ca;
 mod handler;
 mod learned;
 mod trust;
+mod web_view_cache;
 
 pub use learned::{is_learned_passthrough, load_learned_passthrough, LearnerLayer};
 
@@ -45,8 +46,7 @@ pub enum MitmError {
 static PROXY_PORT: OnceLock<u16> = OnceLock::new();
 
 /// Dedicated multi-thread runtime that drives the hudsucker server task.
-/// Kept separate from `hook-tokio` (the Windows path's reqwest runtime) so
-/// the two have no shared scheduler.
+/// Separate from Tauri's runtime, so nothing that happens there slows pages down.
 static MITM_RT: OnceLock<Runtime> = OnceLock::new();
 
 /// Start the MITM proxy. Synchronously installs the rustls aws-lc-rs
@@ -69,7 +69,7 @@ pub fn start(cache: Cache) -> Result<u16, MitmError> {
 
     // hudsucker's RcgenAuthority requires a process-wide `CryptoProvider`.
     // `install_default()` returns Err if one was already installed — race-safe
-    // because reqwest configures its provider per-client (no clash here).
+    // because nothing else in Pouch relies on a different one.
     let _ = hudsucker::rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let authority = ca::load_or_create_authority()?;
@@ -259,6 +259,14 @@ pub fn apply_proxy_to_builder<R: tauri::Runtime, M: tauri::Manager<R>>(
             tracing::error!(target: "hook", "[mitm] proxy_url parse failed: {e}");
             builder
         }
+    }
+}
+
+/// Make WebKit forget what it loaded under other rules, if there is any of it.
+/// Call it on the main thread, before the first window opens.
+pub fn empty_outdated_web_view_cache() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        web_view_cache::empty_if_outdated(POUCH_DATA_STORE_ID, mtm);
     }
 }
 

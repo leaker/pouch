@@ -343,6 +343,7 @@ pub fn run() {
                     mitm::show_trust_quit_alert(&e.to_string());
                     std::process::exit(1);
                 }
+                mitm::empty_outdated_web_view_cache();
             }
 
             #[cfg(target_os = "windows")]
