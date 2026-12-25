@@ -8,9 +8,16 @@ use tauri::AppHandle;
 use tracing::{info, warn};
 
 use super::BoxError;
-use crate::{dialog, util};
+use crate::{dialog, storage, util};
 
 const NAME: &str = "Pouch Root CA";
+
+/// The storage has the time of the last "Not Now" under this key.
+const KEPT: &str = "old_certificate_kept";
+
+/// How long that is good for, in seconds. The certificate does no harm as long
+/// as nobody has a copy of its key.
+const PAUSE: u64 = 7 * 24 * 60 * 60;
 
 /// Delete the key, and the certificate if the user agrees.
 pub async fn remove(app: AppHandle) {
@@ -25,12 +32,17 @@ pub async fn remove(app: AppHandle) {
         return;
     }
     let _ = std::fs::remove_file(folder.join("pouch-ca.key"));
+    let since = |kept| util::now().checked_sub(kept);
+    let kept = storage::get(KEPT).and_then(since);
+    if kept.is_some_and(|seconds| seconds < PAUSE) {
+        return;
+    }
     match remove_certificate(&app).await {
         Ok(true) => {
             let _ = std::fs::remove_dir_all(folder);
             info!(target: "hook", "[mitm] the old root certificate is gone");
         }
-        Ok(false) => {}
+        Ok(false) => storage::set(KEPT, &util::now()),
         Err(e) => {
             warn!(target: "hook", "[mitm] the old root certificate is still there: {e}");
             let message = format!(
