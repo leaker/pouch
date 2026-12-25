@@ -130,10 +130,10 @@ fn clean(word: &str) -> String {
     let (before, rest) = match word.find("://") {
         Some(at) => word.split_at(at + 3),
         // The name of a saved file or, hopefully, something harmless.
-        None if word.contains('/') => ("", word),
+        None if word.contains(['/', '\\']) => ("", word),
         None => return word.to_owned(),
     };
-    let site = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let site = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let rest = rest[..site]
         .rfind('@')
         .map_or(rest, |login| &rest[login + 1..]);
@@ -174,6 +174,10 @@ mod tests {
             (
                 "cannot save a.example/b?key=secret: disk full",
                 "cannot save a.example/b… disk full",
+            ),
+            (
+                r"cannot read Z:\overrides\a.example\b.js%3Fkey=secret: denied",
+                r"cannot read Z:\overrides\a.example\b.js… denied",
             ),
             (
                 "https://a.example/login/https%3a%2f%2fb.example%2f%3fsecret\n",
