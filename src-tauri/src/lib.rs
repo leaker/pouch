@@ -23,6 +23,8 @@ mod dialog;
 mod downloads;
 #[cfg(target_os = "macos")]
 mod failed_page;
+#[cfg(target_os = "macos")]
+mod find;
 mod geometry;
 mod hook;
 mod inject;

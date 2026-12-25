@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSPrintInfo, NSPrintOperation};
+use objc2_app_kit::{NSPrintInfo, NSPrintOperation, NSTextFinderAction};
 use objc2_web_kit::WKWebView;
 use tauri::{AppHandle, Manager, WebviewWindow};
 use url::Url;
 
-use crate::storage;
+use crate::{find, storage};
 
 /// What the user can do with the page in a window.
 #[derive(Clone, Copy)]
@@ -24,6 +24,9 @@ pub(crate) enum Action {
     Forward,
     Zoom(Zoom),
     Print,
+    Find,
+    FindNext,
+    FindPrevious,
 }
 
 #[derive(Clone, Copy)]
@@ -35,12 +38,13 @@ pub(crate) enum Zoom {
 
 /// Do `action` with the page in `window`.
 pub(crate) fn act(window: &WebviewWindow, action: Action) {
-    let app = window.app_handle().clone();
+    let (app, label) = (window.app_handle().clone(), window.label().to_owned());
     let result = window.with_webview(move |webview| {
         // SAFETY: `inner()` is this window's live WKWebView, and Tauri runs the
         // closure on the main thread.
         let view = unsafe { &*webview.inner().cast::<WKWebView>() };
         let sender: Option<&AnyObject> = None;
+        let find = |action| find::act(&label, view, action);
         // SAFETY: actions of a live web view, on the main thread.
         unsafe {
             match action {
@@ -50,6 +54,9 @@ pub(crate) fn act(window: &WebviewWindow, action: Action) {
                 Action::Forward => view.goForward_(sender),
                 Action::Zoom(zoom) => change_zoom(&app, view, zoom),
                 Action::Print => print(view, None),
+                Action::Find => find(NSTextFinderAction::ShowFindInterface),
+                Action::FindNext => find(NSTextFinderAction::NextMatch),
+                Action::FindPrevious => find(NSTextFinderAction::PreviousMatch),
             }
         }
     });

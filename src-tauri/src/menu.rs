@@ -25,6 +25,9 @@ const RELOAD: &str = "pouch.page.reload";
 const RELOAD_FROM_ORIGIN: &str = "pouch.page.reload_from_origin";
 const BACK: &str = "pouch.page.back";
 const FORWARD: &str = "pouch.page.forward";
+const FIND: &str = "pouch.page.find";
+const FIND_NEXT: &str = "pouch.page.find_next";
+const FIND_PREVIOUS: &str = "pouch.page.find_previous";
 const PRINT: &str = "pouch.page.print";
 const ACTUAL_SIZE: &str = "pouch.page.actual_size";
 const ZOOM_IN: &str = "pouch.page.zoom_in";
@@ -85,6 +88,10 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .paste()
         .separator()
         .select_all()
+        .separator()
+        .item(&entry(FIND, "Find…", Some("Cmd+F"))?)
+        .item(&entry(FIND_NEXT, "Find Next", Some("Cmd+G"))?)
+        .item(&entry(FIND_PREVIOUS, "Find Previous", Some("Cmd+Shift+G"))?)
         .build()?;
 
     let view = SubmenuBuilder::new(app, "View")
@@ -177,6 +184,9 @@ pub(crate) fn choose(app: &AppHandle, event: MenuEvent) {
                 BACK => Action::Back,
                 FORWARD => Action::Forward,
                 PRINT => Action::Print,
+                FIND => Action::Find,
+                FIND_NEXT => Action::FindNext,
+                FIND_PREVIOUS => Action::FindPrevious,
                 ACTUAL_SIZE => Action::Zoom(Zoom::Reset),
                 ZOOM_IN | ZOOM_IN_TOO => Action::Zoom(Zoom::In),
                 ZOOM_OUT => Action::Zoom(Zoom::Out),

@@ -585,6 +585,7 @@ pub fn cleanup_window_accessory(label: &str) {
     SPINNERS.with(|cell| {
         cell.borrow_mut().remove(label);
     });
+    crate::find::forget(label);
     tracing::debug!(target: "hook", "[titlebar] cleanup done label={}", label);
 }
 

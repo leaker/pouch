@@ -24,6 +24,7 @@
 //!   wry's `WKWebView` subclass still overrides `draggingUpdated:` and answers
 //!   "copy" where WebKit answered "not here". AppKit then delivers the drop
 //!   anyway and WebKit loads the dropped file or link in place of the page.
+//! - **Finding.** The find bar takes a web view for a text that can be edited.
 //! - **Downloads.** See [`crate::downloads`].
 //! - **Scripts.** Pages get those from `inject/` as they are when a page is
 //!   loaded again, and none of those that Tauri and wry have for their own apps.
@@ -37,7 +38,7 @@ use std::collections::HashSet;
 use std::sync::{mpsc, OnceLock};
 
 use block2::Block;
-use objc2::runtime::{AnyObject, Bool, Imp, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::NSTextField;
 use objc2_foundation::{ns_string, NSError, NSPoint, NSRect, NSSize, NSString};
@@ -67,6 +68,7 @@ pub(crate) fn complete(window: &WebviewWindow) -> tauri::Result<()> {
             downloads::take_over(&app, view);
             complete_navigation_delegate(view);
             complete_ui_delegate(view);
+            hide_replace(view);
             use_webkit_drag_handling(view);
             app
         });
@@ -524,6 +526,19 @@ fn shorten(message: &str) -> String {
         Some(end) => format!("{}\u{2026}", &message[..end]),
         None => message.to_owned(),
     }
+}
+
+/// Without this, the find bar offers to replace what it finds in the page.
+fn hide_replace(view: &WKWebView) {
+    extern "C-unwind" fn is_editable(_: &AnyObject, _: Sel) -> Bool {
+        Bool::NO
+    }
+    // SAFETY: every object has this method. Unlike the runtime, it names wry's
+    // class and not the one that KVO has put in front of it.
+    let class: &AnyClass = unsafe { msg_send![view, class] };
+    let function = is_editable as *const ();
+    // SAFETY: a method of the protocol `NSTextFinderClient`, with its signature.
+    unsafe { objc::add_method(class, sel!(isEditable), function, c"B@:") };
 }
 
 /// Point wry's `draggingUpdated:` override back at WebKit's original. Without
