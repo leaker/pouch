@@ -4,6 +4,10 @@
 //! - `<cache root>/<host>/<path>`: the body, meant to be edited by the user
 //! - `<cache root>/<host>/<path>.meta.json`: content type and headers
 //!
+//! An address can be a page and a folder at once, like `/blog` next to
+//! `/blog/post`, but a name on disk cannot. Whichever comes second gets another
+//! one: `blog.__file__`, or `blog.__dir__/post`.
+//!
 //! Two rules hold everywhere in this module:
 //! - Pages choose their own URLs, so a URL must never name a file outside the
 //!   folder of its own host. [`CacheKey`] enforces this.
@@ -27,6 +31,15 @@ use url::Url;
 /// Appended to the name of a body to get the name of its sidecar.
 const SIDECAR_SUFFIX: &str = ".meta.json";
 
+/// Appended to the name of a body when a folder has the name.
+const FILE_MARKER: &str = ".__file__";
+/// Appended to the name of a folder when a body has the name.
+const FOLDER_MARKER: &str = ".__dir__";
+
+/// The longest name for a body whose sidecar still fits: file systems take 255
+/// UTF-16 units.
+const MAX_NAME: usize = 255 - SIDECAR_SUFFIX.len();
+
 /// Why a URL has no place in the cache.
 #[derive(Debug, Error)]
 pub enum CacheKeyError {
@@ -47,6 +60,7 @@ pub enum CacheKeyError {
 ///   would be replayed. The extension is repeated so editors still recognise
 ///   the file type. Query order is not normalised, as in every HTTP cache.
 /// - **Non-default port**: the folder is `<host>_<port>`.
+/// - **Very long names**: `<beginning>.__cut_<hash>__<ext>`.
 ///
 /// Every URL segment becomes exactly one plain file name (see [`file_name`]),
 /// so joining a key to the cache root cannot leave the root.
@@ -88,6 +102,11 @@ impl CacheKey {
         if let Some(last) = names.last_mut() {
             if !query.is_empty() || last.to_ascii_lowercase().ends_with(SIDECAR_SUFFIX) {
                 *last = with_query_marker(last, query);
+            }
+        }
+        for name in &mut names {
+            if name.encode_utf16().count() > MAX_NAME {
+                *name = cut(name);
             }
         }
 
@@ -233,24 +252,39 @@ fn is_plain_name(name: &str) -> bool {
 /// `foo.js` → `foo.js.__qs_<hash>__.js`. Names without an extension, including
 /// `.htaccess`, get the marker only.
 fn with_query_marker(name: &str, query: &str) -> String {
-    let hash = short_query_hash(query);
-    let ext = match name.rfind('.') {
-        Some(idx) if idx > 0 => &name[idx..],
-        _ => "",
-    };
-    format!("{name}.__qs_{hash}__{ext}")
+    format!("{name}.__qs_{}__{}", short_hash(query), extension(name))
 }
 
-/// 32-bit hex digest of the raw query string. Not a security boundary: a
-/// collision is caught by [`CacheKey::accepts`].
+/// Shorten a name that the file system would not take. Some sites put a token
+/// of several hundred characters into the path.
+fn cut(name: &str) -> String {
+    let beginning = &name[..name.floor_char_boundary(100)];
+    let ext = Some(extension(name)).filter(|ext| ext.len() <= 10);
+    format!(
+        "{beginning}.__cut_{}__{}",
+        short_hash(name),
+        ext.unwrap_or_default()
+    )
+}
+
+/// The extension with its dot. A dot at the start does not begin one.
+fn extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(idx) if idx > 0 => &name[idx..],
+        _ => "",
+    }
+}
+
+/// 32-bit hex digest. Not a security boundary: a collision is caught by
+/// [`CacheKey::accepts`].
 ///
 /// std does not promise that `DefaultHasher` stays the same between Rust
 /// releases, but files on disk depend on it. A test pins its output.
-fn short_query_hash(query: &str) -> String {
+fn short_hash(text: &str) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
     let mut h = DefaultHasher::new();
-    query.hash(&mut h);
+    text.hash(&mut h);
     let full = h.finish();
     // Take the low 32 bits as 8 hex chars; `format!("{:08x}", x as u32)` is
     // explicit about the truncation and guarantees a fixed-width suffix.
@@ -346,8 +380,13 @@ impl Cache {
     /// The file for `key`. `None` when there is none, or when it was saved for
     /// a different URL.
     pub fn read(&self, key: &CacheKey) -> Option<Stored> {
-        let path = key.body_path(&self.root);
-        let Ok(body) = std::fs::read(&path) else {
+        let plain = key.body_path(&self.root);
+        let found = match std::fs::read(&plain) {
+            Ok(body) => Some((plain, body)),
+            Err(_) => find(&self.root, &key.names)
+                .and_then(|marked| Some((marked.clone(), std::fs::read(marked).ok()?))),
+        };
+        let Some((path, body)) = found else {
             let path = key.body_path_without_port(&self.root)?;
             let metadata = read_sidecar(&path)?;
             if !key.accepts(&metadata.original_url) {
@@ -392,32 +431,69 @@ impl Cache {
         body: &[u8],
         mut metadata: Metadata,
     ) -> std::io::Result<WriteOutcome> {
-        /// Held while a pair of files gets its final names, so a body never
-        /// ends up next to the sidecar of another response.
-        static RENAMING: Mutex<()> = Mutex::new(());
+        /// Held while names are given to files and folders. A body never ends
+        /// up next to the sidecar of another response, and a folder never
+        /// where a body is about to be.
+        static NAMING: Mutex<()> = Mutex::new(());
+        let naming = || NAMING.lock().unwrap_or_else(PoisonError::into_inner);
 
-        let target = key.body_path(&self.root);
-        if target.try_exists()? {
-            return Ok(WriteOutcome::KeptExisting);
-        }
-        let folder = target
-            .parent()
-            .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
-        std::fs::create_dir_all(folder)?;
+        let (name, folders) = key
+            .names
+            .split_last()
+            .ok_or_else(|| std::io::Error::other("no name"))?;
+        let folder = {
+            let _naming = naming();
+            if find(&self.root, &key.names).is_some() {
+                return Ok(WriteOutcome::KeptExisting);
+            }
+            let mut folder = self.root.to_path_buf();
+            for name in folders {
+                folder = free(&folder, name, FOLDER_MARKER, Path::is_file);
+            }
+            std::fs::create_dir_all(&folder)?;
+            folder
+        };
         metadata.crc32 = Some(crc32fast::hash(body));
-        let sidecar_file = temp_file_with(folder, &serde_json::to_vec_pretty(&metadata)?)?;
-        let body_file = temp_file_with(folder, body)?;
+        let sidecar_file = temp_file_with(&folder, &serde_json::to_vec_pretty(&metadata)?)?;
+        let body_file = temp_file_with(&folder, body)?;
 
-        let _renaming = RENAMING.lock().unwrap_or_else(PoisonError::into_inner);
-        if target.try_exists()? {
+        let _naming = naming();
+        if find(&self.root, &key.names).is_some() {
             return Ok(WriteOutcome::KeptExisting);
         }
+        let target = free(&folder, name, FILE_MARKER, Path::is_dir);
         // Sidecar first: if Pouch dies in between, a sidecar alone counts as
         // "not cached", while a body alone would be served without its headers.
         sidecar_file.persist(sidecar_path(&target))?;
         body_file.persist(&target)?;
         Ok(WriteOutcome::Stored)
     }
+}
+
+/// The body called `names` in `folder`, each with or without its marker.
+fn find(folder: &Path, names: &[String]) -> Option<PathBuf> {
+    let (name, rest) = names.split_first()?;
+    let marker = if rest.is_empty() {
+        FILE_MARKER
+    } else {
+        FOLDER_MARKER
+    };
+    [folder.join(name), folder.join(format!("{name}{marker}"))]
+        .into_iter()
+        .find_map(|path| match rest {
+            [] => path.is_file().then_some(path),
+            _ if path.is_dir() => find(&path, rest),
+            _ => None,
+        })
+}
+
+/// `name` in `folder`, or with `marker` if something else `is_taken`.
+fn free(folder: &Path, name: &str, marker: &str, is_taken: fn(&Path) -> bool) -> PathBuf {
+    let path = folder.join(name);
+    if is_taken(&path) {
+        return folder.join(format!("{name}{marker}"));
+    }
+    path
 }
 
 impl Stored {
@@ -631,6 +707,39 @@ mod tests {
     }
 
     #[test]
+    fn very_long_names_are_cut() {
+        let fits = "a".repeat(MAX_NAME - 3) + ".js";
+        assert_eq!(
+            name_of(&format!("https://x.com/{fits}")),
+            format!("x.com/{fits}")
+        );
+
+        let root = TempDir::new().unwrap();
+        let long = "\u{5b57}".repeat(300);
+        for (i, url) in [
+            format!("https://x.com/{long}.js"),
+            format!("https://x.com/{long}!.js"),
+            format!("https://x.com/{long}.js?v=1"),
+            format!("https://x.com/{long}/{long}/b.js"),
+            format!("https://x.com/{}.{long}", "a".repeat(200)),
+            // Fits, but its sidecar would not.
+            format!("https://x.com/{}", "a".repeat(250)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let names = key(url).names;
+            assert!(
+                names.iter().all(|name| name.chars().count() < 140),
+                "{names:?}"
+            );
+            assert_eq!(names.last().unwrap().ends_with(".js"), i < 4, "{names:?}");
+            assert_eq!(store(&root, url, url.as_bytes()), WriteOutcome::Stored);
+            assert_eq!(load(&root, url).unwrap(), url.as_bytes());
+        }
+    }
+
+    #[test]
     fn other_ports_get_their_own_folder() {
         assert_eq!(name_of("http://localhost:3000/a.js"), "localhost_3000/a.js");
         assert_eq!(name_of("http://localhost:4000/a.js"), "localhost_4000/a.js");
@@ -809,6 +918,52 @@ mod tests {
     }
 
     #[test]
+    fn a_page_can_be_a_folder_too() {
+        let orders = [
+            ["https://x.com/blog", "https://x.com/blog/post/1"],
+            ["https://x.com/blog/post/1", "https://x.com/blog"],
+        ];
+        for urls in orders {
+            let root = TempDir::new().unwrap();
+            // The one in the middle finds one name taken by a page and the
+            // other by a folder.
+            for url in urls.into_iter().chain(["https://x.com/blog/post"]) {
+                assert_eq!(store(&root, url, url.as_bytes()), WriteOutcome::Stored);
+                assert_eq!(store(&root, url, b"newer"), WriteOutcome::KeptExisting);
+            }
+            for url in urls.into_iter().chain(["https://x.com/blog/post"]) {
+                let stored = read(&root, url).unwrap();
+                assert_eq!(stored.body, url.as_bytes());
+                assert!(!stored.edited, "{url}");
+            }
+            assert_eq!(load(&root, "https://x.com/blog/"), None);
+        }
+    }
+
+    #[test]
+    fn files_next_to_a_deleted_page_are_still_found() {
+        let root = TempDir::new().unwrap();
+        store(&root, "https://x.com/blog", b"page");
+        store(&root, "https://x.com/blog/post", b"post");
+        let post = root.path().join("x.com/blog.__dir__/post");
+        std::fs::write(&post, b"edited").unwrap();
+        std::fs::remove_file(root.path().join("x.com/blog")).unwrap();
+
+        store(&root, "https://x.com/blog/other", b"other");
+        assert!(root.path().join("x.com/blog/other").is_file());
+        assert_eq!(load(&root, "https://x.com/blog/post").unwrap(), b"edited");
+        assert_eq!(
+            store(&root, "https://x.com/blog/post", b"newer"),
+            WriteOutcome::KeptExisting
+        );
+        assert_eq!(
+            store(&root, "https://x.com/blog", b"page"),
+            WriteOutcome::Stored
+        );
+        assert_eq!(load(&root, "https://x.com/blog").unwrap(), b"page");
+    }
+
+    #[test]
     fn deleting_a_body_fetches_it_again() {
         let root = TempDir::new().unwrap();
         let url = "https://x.com/app.js";
@@ -983,6 +1138,25 @@ mod tests {
                 },
             );
             assert_eq!(edited(), expected, "{body_is_newer_by} s");
+        }
+    }
+
+    #[test]
+    fn a_page_and_its_folder_can_be_saved_at_the_same_time() {
+        for round in 0..60 {
+            let root = TempDir::new().unwrap();
+            let urls = ["blog", "blog/a", "blog/a/b", "blog/a/b/c"]
+                .map(|path| format!("https://x.com/{path}"));
+            std::thread::scope(|scope| {
+                for url in &urls {
+                    let root = &root;
+                    scope.spawn(move || assert_eq!(store(root, url, b"x"), WriteOutcome::Stored));
+                    std::thread::sleep(Duration::from_micros(round * 50));
+                }
+            });
+            for url in &urls {
+                assert_eq!(load(&root, url).as_deref(), Some(&b"x"[..]), "{url}");
+            }
         }
     }
 

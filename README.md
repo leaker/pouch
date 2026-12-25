@@ -187,6 +187,8 @@ overrides/
 
 URLs with a query string get a hashed suffix in the filename: `?v=1` makes `bundle.js` land as `bundle.js.__qs_<8-char-hash>__.js`. Different queries map to different files so a stale signed URL never replaces the live one. The trailing `.js` (or `.css`, `.png`, ...) is repeated so your editor still picks the right syntax highlighting.
 
+Two more names you may come across: when an address is both a page and a folder, like `/blog` and `/blog/post`, whichever comes second is stored as `blog.__file__` or in `blog.__dir__/`. And names of more than 245 characters are shortened to `<beginning>.__cut_<8-char-hash>__.<extension>`.
+
 To customize a response, edit the file on disk and reload. To fall back to the live response, delete the file (and its `.meta.json`) — Pouch will refetch and re-cache on the next load.
 
 Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
