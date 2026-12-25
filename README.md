@@ -88,7 +88,7 @@ Press **F12** any time to open DevTools. On macOS, three buttons on the right of
 | Zoom in, zoom out, actual size | `Cmd++`, `Cmd+-`, `Cmd+0` | `Ctrl++`, `Ctrl+-`, `Ctrl+0` |
 | Find in the page | `Cmd+F` | `Ctrl+F` |
 | Print | `Cmd+P` | `Ctrl+P` |
-| DevTools | `F12` | `F12` |
+| DevTools | `F12` (on a MacBook `fn+F12`) | `F12` |
 | Reveal the Pouch folder | `Shift+Cmd+O` | – |
 
 Up to version 2.1.3, `Cmd+R` restarted Pouch. If you want that back, or other keys: on macOS, every menu entry can get its own key in System Settings > Keyboard > Keyboard Shortcuts > App Shortcuts.
