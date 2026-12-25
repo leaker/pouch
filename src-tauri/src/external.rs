@@ -31,15 +31,15 @@ mod macos {
 
     use objc2::MainThreadOnly;
     use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    use objc2_foundation::{NSBundle, NSFileManager, NSString, NSURL};
     use objc2_web_kit::WKWebView;
     use url::Url;
 
     use crate::alert;
 
-    /// It takes links that mount a folder of somebody else, such as `smb:`,
-    /// `afp:` and `ftp:`.
-    const FINDER: &str = "/System/Library/CoreServices/Finder.app";
+    /// They take links that mount a folder or a disk image of somebody else,
+    /// such as `smb:`, `ftp:` and `disk:`.
+    const REFUSED: [&str; 2] = ["com.apple.finder", "com.apple.DiskImageMounter"];
 
     /// How long a page has no say after the user has refused it.
     const PAUSE: Duration = Duration::from_secs(60);
@@ -70,6 +70,12 @@ mod macos {
 
         let workspace = NSWorkspace::sharedWorkspace();
         let app = workspace.URLForApplicationToOpenURL(&link);
+        let id = app.as_ref().and_then(|app| NSBundle::bundleWithURL(app));
+        let id = id.and_then(|bundle| bundle.bundleIdentifier());
+        if id.is_some_and(|id| REFUSED.contains(&id.to_string().as_str())) {
+            tracing::warn!(target: "hook", "[external] refused: a {}: link", url.scheme());
+            return;
+        }
         let Some(app) = app.and_then(|app| app.path()) else {
             tracing::warn!(target: "hook", "[external] no app for {}: links", url.scheme());
             if clicked {
@@ -79,10 +85,6 @@ mod macos {
             }
             return;
         };
-        if app.to_string() == FINDER {
-            tracing::warn!(target: "hook", "[external] refused: a {}: link", url.scheme());
-            return;
-        }
         let app = NSFileManager::defaultManager().displayNameAtPath(&app);
         let app = app.to_string();
         let app = app.strip_suffix(".app").unwrap_or(&app).to_owned();
