@@ -19,6 +19,8 @@ mod config;
 pub mod dialog;
 #[cfg(target_os = "macos")]
 mod downloads;
+#[cfg(target_os = "macos")]
+mod failed_page;
 mod geometry;
 pub mod hook;
 pub mod inject;

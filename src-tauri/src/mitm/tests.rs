@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use http::{header, HeaderMap, Method, Request, Response, StatusCode};
+use http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Body as _, Bytes, Frame, Incoming};
 use hyper::client::conn::{http1, http2};
@@ -43,7 +43,7 @@ use super::sites::{empty, full, Body, Sites};
 use crate::cache_store::{Cache, Stored};
 use crate::hook::policy;
 
-/// Every name belongs to this computer.
+/// Every name belongs to this computer, except those that end with `.invalid`.
 #[derive(Clone)]
 pub struct Resolver;
 
@@ -62,8 +62,12 @@ impl Service<Name> for Resolver {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, _: Name) -> Self::Future {
-        ready(Ok(once(SocketAddr::from(([127, 0, 0, 1], 0)))))
+    fn call(&mut self, name: Name) -> Self::Future {
+        ready(if name.as_str().ends_with(".invalid") {
+            Err(std::io::Error::other("no such name"))
+        } else {
+            Ok(once(SocketAddr::from(([127, 0, 0, 1], 0))))
+        })
     }
 }
 
@@ -291,6 +295,17 @@ impl World {
         };
         Page {
             connection,
+            site: site.to_string(),
+        }
+    }
+
+    /// Without TLS.
+    async fn plain_page(&self, site: &str) -> Page {
+        let stream = TokioIo::new(self.tunnel(site).await);
+        let (requests, connection) = http1::handshake(stream).await.unwrap();
+        tokio::spawn(connection);
+        Page {
+            connection: Connection::Http1(requests),
             site: site.to_string(),
         }
     }
@@ -762,14 +777,7 @@ async fn files_answer_after_other_requests() {
     });
     within(20, async {
         for (turn, method) in ["OPTIONS", "POST", "GET"].into_iter().enumerate() {
-            let stream = world.tunnel(&format!("site.test:{port}")).await;
-            let stream = TokioIo::new(stream);
-            let (requests, connection) = http1::handshake(stream).await.unwrap();
-            tokio::spawn(connection);
-            let mut page = Page {
-                connection: Connection::Http1(requests),
-                site: format!("site.test:{port}"),
-            };
+            let mut page = world.plain_page(&format!("site.test:{port}")).await;
             let first = Request::builder().method(method).uri("/api");
             let first = page.send(first.body(empty()).unwrap()).await;
             let first = first.into_body().collect().await.unwrap().to_bytes();
@@ -787,12 +795,101 @@ async fn files_answer_after_other_requests() {
 }
 
 #[tokio::test]
-async fn a_site_may_be_down() {
+async fn a_page_says_why_it_does_not_load() {
     let world = World::new().await;
-    // Nothing listens there.
+    let mut strangers = Root::new();
+    strangers.versions = ONLY_TLS_1_3;
+    let stranger = strangers.answering(&["h2"], |_| async { Response::new(empty()) });
+    let stranger = stranger.await;
+    // It answers TLS with nonsense, and nothing at all to what is shorter.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let odd = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if stream.read_u8().await.is_ok_and(|first| first == 0x16) {
+                let _ = stream.write_all(&[b'?'; 100]).await;
+            }
+        }
+    });
+
+    // Nothing listens on port 1.
+    for (address, reason, details) in [
+        (
+            "https://127.0.0.1:1",
+            "127.0.0.1:1 does not answer.",
+            "refused",
+        ),
+        (
+            "https://a.invalid:443",
+            "There is no site called a.invalid",
+            "no such name",
+        ),
+        // Of the two attempts, the one that got further has more to say.
+        (
+            &format!("https://site.test:{stranger}"),
+            "secure connection",
+            "invalid peer certificate",
+        ),
+        (
+            &format!("https://site.test:{odd}"),
+            "secure connection",
+            "client error (Connect): ",
+        ),
+        (
+            &format!("http://site.test:{odd}"),
+            "without an answer.",
+            "client error (SendRequest): ",
+        ),
+    ] {
+        let mut page = match address.split_once("://").unwrap() {
+            ("https", site) => within(20, world.page(site, "h2")).await,
+            (_, site) => world.plain_page(site).await,
+        };
+        let mut req = get("/?a&b");
+        req.headers_mut().insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/html,*/*;q=0.8"),
+        );
+        let answer = within(20, page.send(req)).await;
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            answer.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        let html = answer.into_body().collect().await.unwrap().to_bytes();
+        let html = str::from_utf8(&html).unwrap();
+        for text in [reason, details, &format!("{address}/?a&amp;b")] {
+            assert!(html.contains(text), "{text}: {html}");
+        }
+        assert!(!html.contains("corrupt message"), "{html}");
+    }
+}
+
+/// Everything else gets an empty answer.
+#[tokio::test]
+async fn only_what_a_window_shows_says_why() {
+    let world = World::new().await;
     let mut page = within(20, world.page("127.0.0.1:1", "h2")).await;
-    let (status, _) = within(20, page.get("/")).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let html = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+    for (accept, destination, says_why) in [
+        (html, None, true),
+        (html, Some("document"), true),
+        (html, Some("iframe"), false),
+        ("*/*", None, false),
+        ("text/css,*/*;q=0.1", Some("style"), false),
+    ] {
+        let mut req = get("/");
+        req.headers_mut()
+            .insert(header::ACCEPT, HeaderValue::from_static(accept));
+        if let Some(destination) = destination {
+            let destination = HeaderValue::from_static(destination);
+            req.headers_mut().insert("sec-fetch-dest", destination);
+        }
+        let answer = within(20, page.send(req)).await;
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(!body.is_empty(), says_why, "{accept} {destination:?}");
+    }
 }
 
 /// The first byte tells that this is neither TLS nor HTTP.

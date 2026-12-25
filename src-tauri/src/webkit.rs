@@ -5,6 +5,8 @@
 //!
 //! - **The proxy's certificate.** Only the navigation delegate can have WebKit
 //!   accept it. See [`crate::challenge`].
+//! - **Pages that do not load.** wry's navigation delegate hears only of those
+//!   that do, so the window would wait for the others for ever.
 //! - **Page dialogs.** wry's UI delegate has none, so `alert()` shows nothing,
 //!   `confirm()` is always false and `prompt()` always null.
 //! - **`window.close()` and `window.focus()`.** The same delegate ignores them.
@@ -24,25 +26,27 @@
 //! needs none of this: WebView2 has its own dialogs, closes windows, and opens
 //! an unhandled drop in a new tab.
 
-use std::sync::Once;
+use std::sync::OnceLock;
 
 use block2::Block;
 use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{class, sel, MainThreadOnly};
 use objc2_app_kit::NSTextField;
-use objc2_foundation::{ns_string, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{ns_string, NSError, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::{WKFrameInfo, WKWebView};
-use tauri::{Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 
-use crate::{alert, challenge, downloads, objc};
+use crate::{alert, challenge, downloads, failed_page, objc, window};
+
+/// Set with the first window.
+static APP: OnceLock<AppHandle> = OnceLock::new();
 
 /// Fill the gaps. Call it for every new window: the first call changes the
 /// classes, which later windows share.
 pub(crate) fn complete(window: &WebviewWindow) -> tauri::Result<()> {
-    static FIRST_WINDOW: Once = Once::new();
     let app = window.app_handle().clone();
     window.with_webview(move |webview| {
-        FIRST_WINDOW.call_once(|| {
+        APP.get_or_init(|| {
             // SAFETY: `inner()` is this window's live WKWebView, and Tauri
             // runs the closure on the main thread.
             let view = unsafe { &*webview.inner().cast::<WKWebView>() };
@@ -50,25 +54,46 @@ pub(crate) fn complete(window: &WebviewWindow) -> tauri::Result<()> {
             complete_navigation_delegate(view);
             complete_ui_delegate(view);
             use_webkit_drag_handling(view);
+            app
         });
     })
 }
 
-/// Without this, the proxy could not answer for any https site. Comes after
-/// everything else that adds methods to the delegate.
+/// Give wry's navigation delegate what it lacks. Without the first of these the
+/// proxy could not answer for any https site. Comes after everything else that
+/// adds methods to the delegate.
 fn complete_navigation_delegate(view: &WKWebView) {
-    // SAFETY: read and set back on the main thread. The function has the
-    // signature of the protocol's method, and the type string says the same.
+    // SAFETY: read and set back on the main thread. Each function takes what
+    // WebKit passes to its selector, and the type strings say the same.
     unsafe {
         let Some(delegate) = view.navigationDelegate() else {
             return;
         };
         let object: &AnyObject = (*delegate).as_ref();
+        let class = object.class();
         objc::set_method(
-            object.class(),
+            class,
             sel!(webView:didReceiveAuthenticationChallenge:completionHandler:),
             challenge::from_page as *const (),
             c"v@:@@@?",
+        );
+        objc::add_method(
+            class,
+            sel!(webView:didStartProvisionalNavigation:),
+            did_start as *const (),
+            c"v@:@@",
+        );
+        objc::add_method(
+            class,
+            sel!(webView:didFailProvisionalNavigation:withError:),
+            did_fail_to_start as *const (),
+            c"v@:@@@",
+        );
+        objc::add_method(
+            class,
+            sel!(webView:didFailNavigation:withError:),
+            did_break_off as *const (),
+            c"v@:@@@",
         );
         // WebKit asks a delegate what it implements only when it is set.
         view.setNavigationDelegate(Some(&delegate));
@@ -122,6 +147,54 @@ fn complete_ui_delegate(view: &WKWebView) {
         // WebKit asks a delegate what it implements only when it is set.
         view.setUIDelegate(Some(&delegate));
     }
+}
+
+/// A page is on its way. The one before it stays until the site answers.
+extern "C-unwind" fn did_start(_: &AnyObject, _: Sel, view: &WKWebView, _: Option<&AnyObject>) {
+    show_progress(view);
+}
+
+/// Nothing came of a page.
+extern "C-unwind" fn did_fail_to_start(
+    _: &AnyObject,
+    _: Sel,
+    view: &WKWebView,
+    _: Option<&AnyObject>,
+    error: &NSError,
+) {
+    show_progress(view);
+    failed_page::show(view, error);
+}
+
+/// The rest of a page does not come.
+extern "C-unwind" fn did_break_off(
+    _: &AnyObject,
+    _: Sel,
+    view: &WKWebView,
+    _: Option<&AnyObject>,
+    _: &NSError,
+) {
+    show_progress(view);
+}
+
+fn show_progress(view: &WKWebView) {
+    // SAFETY: a plain getter.
+    let loading = unsafe { view.isLoading() };
+    // Every popup starts out empty; that is no page the user is waiting for.
+    if loading && matches!(&*address(view), "" | "about:blank") {
+        return;
+    }
+    if let Some(window) = APP.get().and_then(|app| window::of(app, view)) {
+        window::show_loading(&window, loading);
+    }
+}
+
+/// What `view` shows or is about to show; empty if there is no such thing.
+pub(crate) fn address(view: &WKWebView) -> String {
+    // SAFETY: a plain getter.
+    let url = unsafe { view.URL() };
+    let url = url.and_then(|url| url.absoluteString());
+    url.map(|url| url.to_string()).unwrap_or_default()
 }
 
 extern "C-unwind" fn run_alert(

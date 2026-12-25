@@ -216,27 +216,36 @@ pub(crate) fn ns_window(window: &WebviewWindow) -> tauri::Result<Retained<NSWind
     unsafe { Retained::retain(window) }.ok_or(tauri::Error::WindowNotFound)
 }
 
+/// The window that `view` is in.
+#[cfg(target_os = "macos")]
+pub(crate) fn of(app: &AppHandle, view: &WKWebView) -> Option<WebviewWindow> {
+    let ns_window = view.window()?;
+    let mut windows = app.webview_windows().into_values();
+    windows.find(|window| self::ns_window(window).is_ok_and(|window| window == ns_window))
+}
+
 /// What `view` was to show is a download. Close its window if it has shown
 /// nothing so far, as browsers do, unless there is no other.
 #[cfg(target_os = "macos")]
 pub(crate) fn close_if_empty(app: &AppHandle, view: &WKWebView) {
     // SAFETY: plain getters of live objects.
     let has_page = unsafe { view.backForwardList().currentItem() }.is_some();
-    let windows = app.webview_windows();
-    let window = view.window().and_then(|ns_window| {
-        let mut windows = windows.values();
-        windows.find(|window| self::ns_window(window).is_ok_and(|window| window == ns_window))
-    });
-    let is_waiting = |window: &&WebviewWindow| window.title().is_ok_and(|t| t == LOADING_TITLE);
-    let Some(window) = window.filter(is_waiting).filter(|_| !has_page) else {
+    // WebKit gives the page up, before or after it reports the download.
+    let gave_up = crate::webkit::address(view).is_empty();
+    let is_empty = |window: &WebviewWindow| !has_page && (gave_up || is_waiting(window));
+    let Some(window) = of(app, view).filter(is_empty) else {
         return;
     };
-    if windows.len() == 1 {
-        set_title(window, FALLBACK_TITLE);
-        crate::titlebar::set_loading(window.label(), false);
+    if app.webview_windows().len() == 1 {
+        show_loading(&window, false);
     } else if let Err(e) = window.close() {
         tracing::warn!(target: "hook", "[window] {} stays open: {e}", window.label());
     }
+}
+
+/// Whether a window has nothing to show yet.
+fn is_waiting(window: &WebviewWindow) -> bool {
+    window.title().is_ok_and(|title| title == LOADING_TITLE)
 }
 
 /// The titlebar buttons, and what wry leaves out of its web view.
@@ -258,6 +267,15 @@ fn show_page_title(window: WebviewWindow, title: String) {
     }
 }
 
+/// Show in the titlebar whether a page is on its way.
+#[cfg(target_os = "macos")]
+pub(crate) fn show_loading(window: &WebviewWindow, loading: bool) {
+    crate::titlebar::set_loading(window.label(), loading);
+    if !loading && is_waiting(window) {
+        set_title(window, FALLBACK_TITLE);
+    }
+}
+
 /// Show in the titlebar that a page is on its way.
 fn show_progress(window: WebviewWindow, page: PageLoadPayload<'_>) {
     // Every popup starts out empty; that is no page the user is waiting for.
@@ -269,7 +287,7 @@ fn show_progress(window: WebviewWindow, page: PageLoadPayload<'_>) {
     crate::titlebar::set_loading(window.label(), loading);
     if loading {
         set_title(&window, LOADING_TITLE);
-    } else if window.title().is_ok_and(|title| title == LOADING_TITLE) {
+    } else if is_waiting(&window) {
         set_title(&window, page.url().host_str().unwrap_or(FALLBACK_TITLE));
     }
 }

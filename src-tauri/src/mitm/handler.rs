@@ -2,20 +2,25 @@
 //! `overrides/` answers, or the site does and a copy is saved. The rules for
 //! that are in [`policy`].
 
+use std::error::Error;
+use std::io;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
+use http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode, Uri};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
+use hyper_util::client::legacy as client;
 use hyper_util::rt::TokioIo;
 use tokio::sync::Semaphore;
+use tokio_rustls::rustls;
 use tracing::{debug, info, warn};
 
 use super::copy::{self, Copied};
 use super::proxy::{describe, Proxy};
 use super::sites::{self, Answer, Body};
 use crate::cache_store::{Cache, Metadata};
+use crate::failed_page;
 use crate::hook::policy;
 
 /// Lists every request that a file answered.
@@ -56,10 +61,11 @@ impl Proxy {
             }
         }
 
+        let (uri, is_page) = (req.uri().clone(), is_page(req.headers()));
         let sent = Instant::now();
         let mut res = match self.sites.send(req.map(BodyExt::boxed_unsync)).await {
             Ok(res) => res,
-            Err(e) => return failed(&url, &e),
+            Err(e) => return failed(&uri, &e, is_page),
         };
         if sent.elapsed() > *SLOW {
             warn!(target: "hook", "[mitm] {} ms until the answer from {url}", sent.elapsed().as_millis());
@@ -81,11 +87,11 @@ impl Proxy {
     /// Connect a WebSocket to its site. From then on Pouch only passes on the
     /// bytes, so it does not matter what the two ends agree on.
     async fn open_socket(&self, mut req: Request<Incoming>) -> Response<Body> {
-        let url = req.uri().to_string();
+        let url = req.uri().clone();
         let page_end = hyper::upgrade::on(&mut req);
         let mut res = match self.sites.open_socket(req.map(BodyExt::boxed_unsync)).await {
             Ok(res) => res,
-            Err(e) => return failed(&url, &e),
+            Err(e) => return failed(&url, &e, false),
         };
         if res.status() == StatusCode::SWITCHING_PROTOCOLS {
             let site_end = hyper::upgrade::on(&mut res);
@@ -107,11 +113,59 @@ impl Proxy {
     }
 }
 
-fn failed(url: &str, error: &hyper_util::client::legacy::Error) -> Response<Body> {
-    warn!(target: "hook", "[mitm] no answer from {url}: {}", describe(error));
+/// Whether the answer to a request is what a window shows. A frame that does
+/// not load stays empty, as in other browsers.
+fn is_page(headers: &HeaderMap) -> bool {
+    match headers.get("sec-fetch-dest") {
+        Some(destination) => destination == "document",
+        // WebKit tells http sites nothing about it.
+        None => headers
+            .get(header::ACCEPT)
+            .is_some_and(|types| types.as_bytes().starts_with(b"text/html")),
+    }
+}
+
+fn failed(url: &Uri, error: &client::Error, is_page: bool) -> Response<Body> {
+    let details = describe(error);
+    warn!(target: "hook", "[mitm] no answer from {url}: {details}");
     let mut response = Response::new(sites::empty());
     *response.status_mut() = StatusCode::BAD_GATEWAY;
+    if is_page {
+        let html = failed_page::html(&url.to_string(), &reason(url, error), &details);
+        *response.body_mut() = sites::full(html);
+        let headers = response.headers_mut();
+        let html = HeaderValue::from_static("text/html; charset=utf-8");
+        headers.insert(header::CONTENT_TYPE, html);
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
+}
+
+/// What an error means, for people who do not know the technology.
+fn reason(url: &Uri, error: &client::Error) -> String {
+    let site = url.authority().map_or("The site", |site| site.as_str());
+    if !error.is_connect() {
+        return format!("{site} closed the connection without an answer.");
+    }
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let io = error.downcast_ref::<io::Error>();
+        let rustls = io.and_then(|e| e.get_ref()?.downcast_ref::<rustls::Error>());
+        if error.is::<native_tls::Error>() || rustls.is_some() {
+            return format!(
+                "Pouch could not make a secure connection to {site}. Its certificate may be out \
+                 of date, made for another name, or from someone this Mac does not trust."
+            );
+        }
+        // Looking up a name is the only thing that fails without an error code.
+        if io.is_some_and(|e| e.raw_os_error().is_none() && e.kind() != io::ErrorKind::TimedOut) {
+            return format!(
+                "There is no site called {site}, or this Mac is not connected to the internet."
+            );
+        }
+        cause = error.source();
+    }
+    format!("{site} does not answer.")
 }
 
 /// Pass a response on as it comes in, and save it once it is complete.
