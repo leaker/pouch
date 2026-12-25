@@ -95,6 +95,35 @@ pub(crate) fn load() -> Config {
 /// What some text editors make of quotes.
 const CURLY_QUOTES: [char; 5] = ['\u{201c}', '\u{201d}', '\u{201e}', '\u{2018}', '\u{2019}'];
 
+/// Everything that can stand in the file.
+const SETTINGS: [&str; 6] = [
+    "startup_urls",
+    "window_dimensions",
+    "service_workers",
+    "ignore_urls",
+    "updater",
+    "auto_check",
+];
+
+/// Where the list begins that lacks its bracket at the end, if this is why the
+/// parser fails at `place`: it takes the next setting for an entry.
+fn unclosed_list(text: &str, settings: &DeTable, place: usize) -> Option<usize> {
+    let start = text.get(..place)?.rfind('\n').map_or(0, |end| end + 1);
+    let line = text[start..].lines().next().unwrap_or_default().trim();
+    let is_next_setting = line.starts_with("[updater]")
+        || line
+            .split_once('=')
+            .is_some_and(|(name, _)| SETTINGS.contains(&name.trim()));
+    if !is_next_setting && !text[place..].trim().is_empty() {
+        return None;
+    }
+    let lists = settings.values().filter(|value| value.get_ref().is_array());
+    lists
+        .map(|list| list.span())
+        .find(|list| list.start < start && place <= list.end)
+        .map(|list| list.start)
+}
+
 fn is_unclosed_text(error: &toml::de::Error) -> bool {
     let kinds = [
         "basic string, expected `\"`",
@@ -122,7 +151,7 @@ impl Config {
             problems: Vec::new(),
         };
         if let Some(first) = errors.iter().min_by_key(|error| place(error)) {
-            let start = place(first);
+            let mut start = place(first);
             let (before, after) = text.split_at_checked(start).unwrap_or((text, ""));
             let mut there = errors.iter().filter(|error| place(error) == start);
             let problem = if before.ends_with('\\') {
@@ -131,6 +160,9 @@ impl Config {
                 "Write straight quotes, \"like these\"."
             } else if there.any(is_unclosed_text) {
                 "A closing quote is missing."
+            } else if let Some(list) = unclosed_list(text, settings.get_ref(), start) {
+                start = list;
+                "The list that begins here needs a ] at its end."
             } else {
                 first.message()
             };
@@ -271,14 +303,6 @@ impl Reader {
 
 /// The setting that the user means by `name`, if that is a slip of the pen.
 fn similar_setting(name: &str) -> Option<&'static str> {
-    const SETTINGS: [&str; 6] = [
-        "startup_urls",
-        "window_dimensions",
-        "service_workers",
-        "ignore_urls",
-        "updater",
-        "auto_check",
-    ];
     let slips = |setting: &&str| edits(&name.to_lowercase(), setting);
     let best = SETTINGS.into_iter().min_by_key(slips)?;
     (slips(&best) <= 3).then_some(best)
@@ -569,11 +593,10 @@ mod tests {
     #[test]
     fn a_list_without_an_end_is_one_mistake() {
         let more = "service_workers = true\n[updater]\nauto_check = false\n";
+        let no_bracket = "Line 1: The list that begins here needs a ] at its end.";
         for (list, expected) in [
-            (
-                "startup_urls = [\"a.example\"\n",
-                "Line 2: missing comma between array elements, expected `,`",
-            ),
+            ("startup_urls = [\"a.example\"\n", no_bracket),
+            ("startup_urls = [\n  \"a.example\",\n\n# more\n", no_bracket),
             (
                 "startup_urls = [\"a.example\", \"b.example]\n",
                 "Line 1: A closing quote is missing.",
@@ -591,6 +614,18 @@ mod tests {
             assert_eq!(addresses(&config), ["https://a.example/"]);
             assert_eq!(config.problems, [expected]);
         }
+        for (rest, line) in [("", 2), ("[updater]\nauto_check = false\n", 2)] {
+            let text = format!("\nignore_urls = [\n  {{ suffix = \"b.example\" }},\n{rest}");
+            let expected = format!("Line {line}: The list that begins here needs a ] at its end.");
+            assert_eq!(Config::read(&text).problems, [expected]);
+        }
+        // Not every mistake in a list is this one.
+        let text =
+            "ignore_urls = [\n  { suffix = \"b.example\" }\n  { suffix = \"c.example\" }\n]\n";
+        assert_eq!(
+            Config::read(text).problems,
+            ["Line 3: missing comma between array elements, expected `,`"]
+        );
     }
 
     #[test]
