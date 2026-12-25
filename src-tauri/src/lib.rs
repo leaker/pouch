@@ -21,6 +21,7 @@ mod config;
 mod dialog;
 #[cfg(target_os = "macos")]
 mod downloads;
+mod external;
 #[cfg(target_os = "macos")]
 mod failed_page;
 #[cfg(target_os = "macos")]

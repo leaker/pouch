@@ -21,6 +21,8 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 use url::Url;
 
 use crate::config::{Config, WindowDimensions};
+#[cfg(target_os = "windows")]
+use crate::external;
 use crate::geometry::{self, Placement};
 use crate::inject::Scripts;
 
@@ -192,6 +194,8 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let label = format!("{label}{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let app_for_popups = app.clone();
+    #[cfg(target_os = "windows")]
+    let opener = label.clone();
     #[cfg_attr(target_os = "macos", expect(unused_mut))]
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title(title)
@@ -203,7 +207,16 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
         .disable_drag_drop_handler()
         .on_document_title_changed(show_page_title)
         .on_page_load(show_progress)
-        .on_new_window(move |url, features| open_for_page(&app_for_popups, url, features));
+        .on_new_window(move |url, features| {
+            #[cfg(target_os = "windows")]
+            if external::is_for_an_app(&url) {
+                if let Some(opener) = app_for_popups.get_webview_window(&opener) {
+                    external::follow(&opener, &url);
+                }
+                return NewWindowResponse::Deny;
+            }
+            open_for_page(&app_for_popups, url, features)
+        });
     #[cfg(target_os = "windows")]
     {
         builder = builder.zoom_hotkeys_enabled(true);

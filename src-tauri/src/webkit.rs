@@ -24,6 +24,7 @@
 //!   wry's `WKWebView` subclass still overrides `draggingUpdated:` and answers
 //!   "copy" where WebKit answered "not here". AppKit then delivers the drop
 //!   anyway and WebKit loads the dropped file or link in place of the page.
+//! - **Links to other apps.** See [`crate::external`].
 //! - **Finding.** The find bar takes a web view for a text that can be edited.
 //! - **Downloads.** See [`crate::downloads`].
 //! - **Scripts.** Pages get those from `inject/` as they are when a page is
@@ -47,14 +48,16 @@ use objc2_web_kit::{
     WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
+use url::Url;
 
-use crate::{alert, browse, challenge, downloads, failed_page, objc, titlebar, window};
+use crate::{alert, browse, challenge, downloads, external, failed_page, objc, titlebar, window};
 
 /// Set with the first window.
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
-/// wry's own [`decide`].
+/// wry's own [`decide`] and [`create_window`].
 static WRY_DECIDES: OnceLock<Imp> = OnceLock::new();
+static WRY_CREATES: OnceLock<Imp> = OnceLock::new();
 
 /// Fill the gaps. Call it for every new window: the first call changes the
 /// classes, which later windows share.
@@ -154,6 +157,15 @@ fn complete_ui_delegate(view: &WKWebView) {
             run_prompt as *const (),
             c"v@:@@@@@?",
         );
+        let wry_creates = objc::set_method(
+            class,
+            sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
+            create_window as *const (),
+            c"@@:@@@@",
+        );
+        if let Some(wry_creates) = wry_creates {
+            WRY_CREATES.get_or_init(|| wry_creates);
+        }
         // The methods with an underscore are not in the public protocol; WebKit
         // has no other way to ask for them.
         objc::add_method(
@@ -208,6 +220,9 @@ extern "C-unwind" fn decide(
     action: &WKNavigationAction,
     reply: &Block<dyn Fn(WKNavigationActionPolicy)>,
 ) {
+    if offer_to_app(view, action) {
+        return reply.call((WKNavigationActionPolicy::Cancel,));
+    }
     // SAFETY: plain getters of live objects.
     let is_reload = unsafe {
         action.navigationType() == WKNavigationType::Reload
@@ -233,6 +248,50 @@ extern "C-unwind" fn decide(
         },
         None => reply.call((WKNavigationActionPolicy::Allow,)),
     }
+}
+
+/// A page wants a new window, which wry then asks [`crate::window`] for.
+extern "C-unwind" fn create_window(
+    this: &AnyObject,
+    selector: Sel,
+    view: &WKWebView,
+    configuration: &AnyObject,
+    action: &WKNavigationAction,
+    features: &AnyObject,
+) -> *mut AnyObject {
+    type Create = unsafe extern "C-unwind" fn(
+        &AnyObject,
+        Sel,
+        &WKWebView,
+        &AnyObject,
+        &WKNavigationAction,
+        &AnyObject,
+    ) -> *mut AnyObject;
+    match WRY_CREATES.get() {
+        // An app needs no window of Pouch's.
+        Some(wry) if !offer_to_app(view, action) => unsafe {
+            // SAFETY: it was there for this selector, so it takes the same.
+            let wry = std::mem::transmute::<Imp, Create>(*wry);
+            wry(this, selector, view, configuration, action, features)
+        },
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// If the page goes to a link for another app, see to it and return true.
+fn offer_to_app(view: &WKWebView, action: &WKNavigationAction) -> bool {
+    // SAFETY: plain getters of a live object. The first one is not public.
+    let (clicked, url): (bool, _) = unsafe {
+        let clicked = msg_send![action, _isUserInitiated];
+        (clicked, action.request().URL())
+    };
+    let url = url.and_then(|url| url.absoluteString());
+    let url = url.and_then(|url| Url::parse(&url.to_string()).ok());
+    let Some(url) = url.filter(external::is_for_an_app) else {
+        return false;
+    };
+    external::offer(view, &url, clicked);
+    true
 }
 
 /// From the next page on, run `sources` in every document of `window`, and

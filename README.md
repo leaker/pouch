@@ -93,6 +93,8 @@ Press **F12** any time to open DevTools. On macOS, three buttons on the right of
 
 Up to version 2.1.3, `Cmd+R` restarted Pouch. If you want that back, or other keys: on macOS, every menu entry can get its own key in System Settings > Keyboard > Keyboard Shortcuts > App Shortcuts.
 
+Links for other apps, such as a mail address or a meeting, open there. Pouch asks first, except for a mail address that you click on macOS.
+
 Downloads go to your Downloads folder. On macOS the title bar shows how far they are, and a file is called `<name>.part` until it is complete.
 
 ### First run on Windows after upgrading from v2.0.x
