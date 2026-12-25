@@ -18,10 +18,9 @@
 # Reload: edits take effect on the next launch. The titlebar Reload button
 # (Cmd+R) re-reads this file by restarting the application.
 #
-# Failures (file missing / parse error / invalid entries) never abort startup —
-# Pouch logs at WARN and falls through to safe defaults (empty startup_urls
-# triggers an NSAlert prompt on macOS; missing window_dimensions defaults to
-# "inherit"; missing ignore_urls means no filtering).
+# Mistakes: Pouch leaves out only the setting or the list entry that it does not
+# understand, and tells you at launch which line to correct. Save the file as
+# UTF-8.
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -30,8 +29,7 @@
 # - The windows share cookies, storage and cache.
 # - "https://" may be left out: "example.com". A server on this computer or on
 #   the local network then opens with http: "localhost:3000", "192.168.0.1".
-# - Only http and https addresses open. Anything else is skipped with a WARN
-#   log; the rest of the list is kept.
+# - Only http and https addresses open.
 # - Without an address to open, Pouch asks for one on macOS. On Windows it says
 #   so and offers to open the folder with this file.
 startup_urls = ["https://www.leelib.com"]
@@ -55,26 +53,17 @@ startup_urls = ["https://www.leelib.com"]
 #   "fullscreen" — real fullscreen, hides window chrome (title bar, traffic
 #                  lights, taskbar).
 #   { width = <px>, height = <px> }
-#                — fixed logical-pixel inner size (DPR-independent).
-#
-# Validation: unknown strings (e.g. "Maximized", "FULLSCREEN", "max", or the
-# legacy v1.0.x value "screen") fail to parse and the loader falls through
-# to "inherit". Negative / non-integer width or height also fail to parse;
-# zero values are accepted but fall back to "maximized" mode at startup.
+#                — fixed logical-pixel inner size (DPR-independent). A zero
+#                  opens the window maximised.
 window_dimensions = "inherit"
 
 # -----------------------------------------------------------------------------
-# ignore_urls: per-entry blacklist applied to the original URL after URL
-# resolution. Matched URLs are still fetched (the upstream response is
-# handed to the webview) but the local cache is neither read nor written —
-# i.e. "fetch but do not write". Intent: let implicit browser-emitted
-# telemetry / font / CDN requests pass through without polluting overrides/.
+# ignore_urls: addresses that Pouch leaves alone. Pages get them from the
+# network as usual, and Pouch neither saves them in overrides/ nor replaces them
+# with a file from there. Good for statistics, fonts and public CDNs that would
+# only fill the folder.
 # -----------------------------------------------------------------------------
-# Each entry has EXACTLY ONE of the following four keys — the field name is
-# the variant tag (no magic prefix strings on the value). Missing field, an
-# empty array, or supplying more than one of the four keys all mean
-# "no filtering" (the latter fails parsing for the whole array; the loader
-# warns and installs an empty rule set).
+# Each entry has one of these four fields:
 #
 #   suffix       — host suffix, APEX INCLUDED. `gstatic.com` matches both
 #                  `gstatic.com` itself and any subdomain like
@@ -87,11 +76,9 @@ window_dimensions = "inherit"
 #   url_wildcard — full-URL glob; `*` matches ANY characters (including `/`).
 #                  All other regex meta is escaped. Auto-anchored at both
 #                  ends.
-#   url_regex    — raw `regex::Regex` against the full URL. NOT auto-
-#                  anchored — caller controls `^` / `$`.
-#
-# Host comparisons parse the URL via the `url` crate, so scheme / port /
-# path / userinfo / IPv6 brackets are handled correctly.
+#   url_regex    — regular expression (Rust syntax) for any part of the full
+#                  URL; `^` and `$` stand for its beginning and end. Write it
+#                  in single quotes, which take backslashes as they are.
 ignore_urls = [
   # Google static asset CDN (apex + all subdomains)
   { suffix = "gstatic.com" },
@@ -155,6 +142,7 @@ service_workers = false
 # (see tauri.conf.json -> plugins.updater); on Windows the same
 # `latest.json` is fetched directly to read the `version` field for the
 # notice. The only user-facing knob is the auto_check flag below.
+# Keep this section at the end: every line below [updater] belongs to it.
 [updater]
 # When true, Pouch quietly checks for a new release about 5 seconds
 # after startup and again every 24 hours while the app is running; you

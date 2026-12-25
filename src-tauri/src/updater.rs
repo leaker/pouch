@@ -37,11 +37,9 @@
 //! they explicitly asked.
 //!
 //! The endpoint + signing pubkey live in `tauri.conf.json -> plugins.updater`;
-//! the user-facing on/off switch lives in `hook.conf.toml -> [updater]`
-//! (read via [`crate::config::is_updater_auto_check_enabled`]) — the
-//! switch gates BOTH platforms: macOS skips its plugin check, Windows
-//! skips the latest.json fetch, both honoured every 24h tick. Note that
-//! disabling `auto_check` on Windows means **no checks at all**: there
+//! the user-facing on/off switch lives in `hook.conf.toml -> [updater]`:
+//! with `auto_check = false`, `lib.rs` never calls [`check_silent`]. Note
+//! that disabling `auto_check` on Windows means **no checks at all**: there
 //! is no menu fallback to trigger one manually.
 
 use tauri::AppHandle;
@@ -68,8 +66,7 @@ const LATEST_JSON_URL: &str =
 /// Silent post-startup check. Spawned from the `lib.rs` setup closure
 /// behind a 5-second sleep so it never competes with first-window
 /// rendering / MITM warm-up, then re-armed every 24h. Bails on
-/// non-installed layouts (dev, portable .app) and on
-/// `hook.conf.toml -> [updater] auto_check = false`.
+/// non-installed layouts (dev, portable .app).
 ///
 /// Platform split inside:
 ///   - macOS: full `tauri-plugin-updater` download-and-install flow.
@@ -78,13 +75,6 @@ const LATEST_JSON_URL: &str =
 pub async fn check_silent(app: AppHandle) {
     if !is_installed_layout() {
         info!(target: "hook", "[updater] non-installed layout; skipping silent check");
-        return;
-    }
-    if !crate::config::is_updater_auto_check_enabled() {
-        info!(
-            target: "hook",
-            "[updater] hook.conf.toml [updater] auto_check = false; skipping silent check"
-        );
         return;
     }
 

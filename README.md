@@ -105,7 +105,9 @@ A fully-commented default is seeded on first launch and never overwritten — op
 - `service_workers` — whether pages may use service workers. Default `false`, because a page that loads its files through one may not show what you change in `overrides/`, and on Windows Pouch cannot stash those files either. Set it to `true` for a site that needs them, for example to work offline.
 - `updater.auto_check` — whether Pouch silently checks for updates ~5 seconds after launch and again every 24 hours. Default `true`. On macOS, setting it to `false` keeps the "Check for Updates…" menu item available for an on-demand check; on Windows there is no manual entry, so `false` means **no checks at all**.
 
-See the [sample `hook.conf.toml`](hook.conf.toml) at the project root for inline documentation on every field, including how parse failures are handled.
+See the [sample `hook.conf.toml`](hook.conf.toml) at the project root for inline documentation on every field.
+
+If something in the file is wrong, Pouch leaves out only that setting or list entry and tells you at launch which line to correct. Two usual slips: a regular expression belongs in single quotes, and settings other than `auto_check` belong above the line `[updater]`.
 
 ## Updates
 

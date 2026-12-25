@@ -28,9 +28,14 @@ pub(crate) fn new_window(app: &AppHandle) {
     }
 }
 
-/// Ask for the first address. `None` means that the user cancelled.
-pub(crate) fn welcome() -> Option<Url> {
-    ask("Welcome to Pouch", "Enter a web address to open.")
+/// Ask for the first address. Mistakes in the config file can be the reason why
+/// there is none. `None` means that the user cancelled.
+pub(crate) fn welcome(mistakes: Option<String>) -> Option<Url> {
+    let reason = mistakes.map_or_else(String::new, |mistakes| {
+        format!("There are mistakes in hook.conf.toml:\n\n{mistakes}\n\n")
+    });
+    let message = format!("{reason}Enter a web address to open.");
+    ask("Welcome to Pouch", &message)
 }
 
 /// Ask until the answer is an address or the user cancels.

@@ -13,392 +13,248 @@
 //! Addresses are compared in their normal form: the host in lower case, no
 //! default port and no `#fragment`.
 
-use std::sync::RwLock;
+use std::sync::OnceLock;
 
 use regex::Regex;
-use serde::Deserialize;
-use tracing::warn;
-use url::Url;
+use toml::de::DeValue;
+use url::{Host, Url};
 
-/// On-disk schema for a single entry in `hook.conf.toml`'s `ignore_urls`
-/// array. Untagged: the present field name selects the variant. Each variant
-/// uses `deny_unknown_fields` so an entry that mixes variant keys (e.g.
-/// `{ "suffix": "...", "wildcard": "..." }`) fails to match any single variant
-/// and the whole `ignore_urls` value falls through to the loader's warn-and-
-/// drop path. `comment` is schema-only and never consulted at runtime.
-#[derive(Debug, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum IgnoreEntry {
-    /// Host suffix, includes the apex (`gstatic.com` matches `gstatic.com`
-    /// **and** `fonts.gstatic.com`).
-    Suffix {
-        suffix: String,
-        #[serde(default)]
-        #[allow(dead_code)] // schema-only legacy field (TOML uses `#` comments instead)
-        comment: Option<String>,
-    },
-    /// Host glob; `*` matches a single label segment and does **not** cross `.`.
-    Wildcard {
-        wildcard: String,
-        #[serde(default)]
-        #[allow(dead_code)]
-        comment: Option<String>,
-    },
-    /// URL glob; `*` matches anything, `/` included. Auto-anchored.
-    UrlWildcard {
-        url_wildcard: String,
-        #[serde(default)]
-        #[allow(dead_code)]
-        comment: Option<String>,
-    },
-    /// Full-URL `regex::Regex`. **Not** auto-anchored.
-    UrlRegex {
-        url_regex: String,
-        #[serde(default)]
-        #[allow(dead_code)]
-        comment: Option<String>,
-    },
+/// The list, once the config file has been read.
+static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+
+/// Use this list from now on.
+pub(crate) fn set(rules: Vec<Rule>) {
+    let _ = RULES.set(rules);
 }
 
-/// Compiled runtime form of a single ignore rule. Built once at startup via
-/// [`compile_entries`].
+/// Whether the user listed this address.
+pub(crate) fn is_ignored(url: &Url) -> bool {
+    RULES
+        .get()
+        .is_some_and(|rules| rules.iter().any(|rule| rule.matches(url)))
+}
+
+/// The list as a text that changes when the list does.
+#[cfg(target_os = "macos")]
+pub(crate) fn fingerprint() -> String {
+    format!("{:?}", RULES.get().map_or(&[][..], Vec::as_slice))
+}
+
+/// An entry of the list.
 #[derive(Debug)]
-pub enum IgnoreMatcher {
-    /// `suffix` — host equals the suffix, or ends with `.<suffix>` (apex
-    /// included). Stored as the lowercased host string; cheaper than a regex.
-    HostSuffix(String),
-    /// `wildcard` — host glob compiled to a host-level regex (`*` = `[^.]*`).
-    HostRegex(Regex),
-    /// `url_wildcard` (auto-anchored, `*` = `.*`) and `url_regex` (raw, no
-    /// auto-anchor) both flatten into a full-URL regex.
-    UrlRegex(Regex),
+pub(crate) enum Rule {
+    /// A host and everything below it.
+    Below(String),
+    Host(Regex),
+    Address(Regex),
 }
 
-/// Process-wide compiled matchers, populated by [`set_matchers`]. Wrapped in a
-/// `RwLock` so the Reload path can atomically replace the rule set at runtime
-/// (`std::sync::RwLock` keeps zero new dependencies; readers hit the hot path
-/// — `is_ignored` — and writers run only on startup / explicit reload, so
-/// reader contention is essentially nil).
-///
-/// Stays empty (`Vec::new()`) until the first [`set_matchers`] call; readers
-/// short-circuit on the empty vec.
-static IGNORE_MATCHERS: RwLock<Vec<IgnoreMatcher>> = RwLock::new(Vec::new());
-
-/// Convert a host glob (`*.google.com`, `ads.*.com`) into an anchored regex
-/// where `*` only matches a single label segment (no `.`).
-fn host_glob_to_regex(glob: &str) -> String {
-    let mut out = String::with_capacity(glob.len() + 8);
-    out.push('^');
-    for ch in glob.chars() {
-        match ch {
-            '*' => out.push_str("[^.]*"),
-            '.' | '\\' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
+impl Rule {
+    /// Understand an entry such as `{ suffix = "example.com" }`, or say what
+    /// the user has to change. A rule that could never apply is a mistake too.
+    pub(crate) fn new(entry: &DeValue) -> Result<Self, String> {
+        let fields: Vec<_> = entry
+            .as_table()
+            .into_iter()
+            .flat_map(|table| table.iter())
+            .map(|(name, value)| (name.get_ref().as_ref(), value.get_ref().as_str()))
+            // Files converted from the JSON of version 1 can have comments.
+            .filter(|(name, _)| *name != "comment")
+            .collect();
+        let [(field, Some(pattern))] = fields[..] else {
+            return Err(FORM.into());
+        };
+        let pattern = pattern.trim();
+        let no_host = || format!("\u{201c}{pattern}\u{201d} is not a host, such as example.com.");
+        match field {
+            _ if pattern.is_empty() => Err(FORM.into()),
+            // Often written with a dot or a star in front.
+            "suffix" => Host::parse(pattern.trim_start_matches(['*', '.']))
+                .map(|host| Self::Below(host.to_string()))
+                .map_err(|_| no_host()),
+            "wildcard" if pattern.contains(['/', ':']) => Err(no_host()),
+            "wildcard" => glob(&pattern.to_lowercase(), "[^.]*").map(Self::Host),
+            "url_wildcard" if !could_begin_an_address(pattern) => Err(format!(
+                "\u{201c}{pattern}\u{201d} never applies, because addresses begin with https:// or http://."
+            )),
+            "url_wildcard" => glob(pattern, ".*").map(Self::Address),
+            "url_regex" => regex(pattern).map(Self::Address),
+            _ => Err(FORM.into()),
         }
     }
-    out.push('$');
-    out
-}
 
-/// Convert a URL glob (`https://example.com/api/*`) into an anchored regex
-/// where `*` matches any characters (including `/`). All other regex meta is
-/// escaped.
-fn url_glob_to_regex(glob: &str) -> String {
-    let mut out = String::with_capacity(glob.len() + 8);
-    out.push('^');
-    for ch in glob.chars() {
-        match ch {
-            '*' => out.push_str(".*"),
-            '.' | '\\' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('$');
-    out
-}
-
-/// Compile a list of [`IgnoreEntry`] into runtime matchers, logging and
-/// skipping any individual entry that fails (empty pattern, invalid regex).
-/// Always returns the successfully compiled subset; never errors out.
-pub fn compile_entries(entries: &[IgnoreEntry]) -> Vec<IgnoreMatcher> {
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        match entry {
-            IgnoreEntry::Suffix { suffix, .. } => {
-                let trimmed = suffix.trim();
-                if trimmed.is_empty() {
-                    warn!(
-                        target: "hook",
-                        "[ignore_filter] skipping ignore_urls entry with empty `suffix`"
-                    );
-                    continue;
-                }
-                out.push(IgnoreMatcher::HostSuffix(trimmed.to_ascii_lowercase()));
-            }
-            IgnoreEntry::Wildcard { wildcard, .. } => {
-                let trimmed = wildcard.trim();
-                if trimmed.is_empty() {
-                    warn!(
-                        target: "hook",
-                        "[ignore_filter] skipping ignore_urls entry with empty `wildcard`"
-                    );
-                    continue;
-                }
-                let re_src = host_glob_to_regex(&trimmed.to_ascii_lowercase());
-                match Regex::new(&re_src) {
-                    Ok(re) => out.push(IgnoreMatcher::HostRegex(re)),
-                    Err(e) => warn!(
-                        target: "hook",
-                        "[ignore_filter] skipping invalid host wildcard {:?}: {}",
-                        trimmed, e
-                    ),
-                }
-            }
-            IgnoreEntry::UrlWildcard { url_wildcard, .. } => {
-                let trimmed = url_wildcard.trim();
-                if trimmed.is_empty() {
-                    warn!(
-                        target: "hook",
-                        "[ignore_filter] skipping ignore_urls entry with empty `url_wildcard`"
-                    );
-                    continue;
-                }
-                let re_src = url_glob_to_regex(trimmed);
-                match Regex::new(&re_src) {
-                    Ok(re) => out.push(IgnoreMatcher::UrlRegex(re)),
-                    Err(e) => warn!(
-                        target: "hook",
-                        "[ignore_filter] skipping invalid url_wildcard {:?}: {}",
-                        trimmed, e
-                    ),
-                }
-            }
-            IgnoreEntry::UrlRegex { url_regex, .. } => {
-                let trimmed = url_regex.trim();
-                if trimmed.is_empty() {
-                    warn!(
-                        target: "hook",
-                        "[ignore_filter] skipping ignore_urls entry with empty `url_regex`"
-                    );
-                    continue;
-                }
-                match Regex::new(trimmed) {
-                    Ok(re) => out.push(IgnoreMatcher::UrlRegex(re)),
-                    Err(e) => warn!(
-                        target: "hook",
-                        "[ignore_filter] skipping invalid url_regex {:?}: {}",
-                        trimmed, e
-                    ),
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Install (or replace) the compiled matcher set process-wide. Used both at
-/// startup and by the runtime Reload path — calling twice atomically swaps in
-/// the freshly-compiled rule set under a short write-lock window. A poisoned
-/// lock (panic in another thread while holding the write guard, which the
-/// reader never does) is logged and dropped — `is_ignored` already treats a
-/// poisoned read as "no rules", so a one-off poison never escalates into a
-/// process kill.
-pub fn set_matchers(entries: &[IgnoreEntry]) {
-    let compiled = compile_entries(entries);
-    match IGNORE_MATCHERS.write() {
-        Ok(mut guard) => {
-            *guard = compiled;
-        }
-        Err(e) => warn!(
-            target: "hook",
-            "[ignore_filter] set_matchers: write lock poisoned: {e}"
-        ),
-    }
-}
-
-impl IgnoreMatcher {
     fn matches(&self, url: &Url) -> bool {
         let host = url.host_str().unwrap_or_default();
         match self {
-            IgnoreMatcher::HostSuffix(suffix) => host
-                .strip_suffix(suffix.as_str())
+            Self::Below(top) => host
+                .strip_suffix(top.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.ends_with('.')),
-            IgnoreMatcher::HostRegex(re) => re.is_match(host),
-            IgnoreMatcher::UrlRegex(re) => re.is_match(url.as_str()),
+            Self::Host(regex) => regex.is_match(host),
+            Self::Address(regex) => regex.is_match(url.as_str()),
         }
     }
 }
 
-/// Whether the user listed this address. Without a list, or if the lock is
-/// poisoned, none is.
-pub fn is_ignored(url: &Url) -> bool {
-    IGNORE_MATCHERS
-        .read()
-        .is_ok_and(|matchers| matchers.iter().any(|matcher| matcher.matches(url)))
+/// What an entry looks like.
+const FORM: &str = "Give each entry one of suffix, wildcard, url_wildcard and url_regex, \
+                    such as { suffix = \"example.com\" }.";
+
+fn could_begin_an_address(pattern: &str) -> bool {
+    let start = pattern.split('*').next().unwrap_or_default();
+    ["https://", "http://"]
+        .iter()
+        .any(|scheme| scheme.starts_with(start) || start.starts_with(scheme))
 }
 
-/// The current rules as a text that changes when they do.
-#[cfg(target_os = "macos")]
-pub fn fingerprint() -> String {
-    IGNORE_MATCHERS
-        .read()
-        .map(|matchers| format!("{matchers:?}"))
-        .unwrap_or_default()
+/// Compares the whole text with `pattern`, in which `*` stands for `star`.
+fn glob(pattern: &str, star: &str) -> Result<Regex, String> {
+    let parts: Vec<_> = pattern.split('*').map(regex::escape).collect();
+    regex(&format!("^{}$", parts.join(star)))
+}
+
+fn regex(pattern: &str) -> Result<Regex, String> {
+    Regex::new(pattern).map_err(|e| {
+        // The message repeats the pattern and names the reason at the end.
+        let e = e.to_string();
+        let reason = e.lines().last().unwrap_or_default();
+        let reason = reason.trim_start_matches("error: ");
+        format!("\u{201c}{pattern}\u{201d} is not a regular expression: {reason}.")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Compile a single-entry JSON snippet to its sole matcher; panics on
-    /// parse / compile failure so the test name surfaces the error directly.
-    fn matcher(json: &str) -> IgnoreMatcher {
-        let entries: Vec<IgnoreEntry> =
-            serde_json::from_str(&format!("[{}]", json)).expect("parse entry");
-        compile_entries(&entries)
-            .into_iter()
-            .next()
-            .expect("compile produced no matcher")
+    fn read(entry: &str) -> Result<Rule, String> {
+        Rule::new(DeValue::parse(entry).unwrap().get_ref())
     }
 
-    fn hits(matcher: &IgnoreMatcher, url: &str) -> bool {
-        matcher.matches(&Url::parse(url).unwrap())
+    fn hits(entry: &str, url: &str) -> bool {
+        read(entry).unwrap().matches(&Url::parse(url).unwrap())
     }
-
-    // --- suffix --------------------------------------------------------------
 
     #[test]
-    fn suffix_matches_apex() {
+    fn a_suffix_covers_the_host_and_its_subdomains() {
+        let rule = r#"{ suffix = "gstatic.com" }"#;
+        assert!(hits(rule, "https://gstatic.com/x"));
+        assert!(hits(rule, "https://fonts.gstatic.com/x"));
+        assert!(hits(rule, "http://a.b.gstatic.com:8080/x"));
+        assert!(!hits(rule, "https://notgstatic.com/x"));
+        assert!(!hits(rule, "https://gstatic.com.evil/x"));
+        assert!(!hits(rule, "https://example.com/gstatic.com"));
+    }
+
+    #[test]
+    fn a_suffix_is_understood_however_it_is_written() {
+        for written in [
+            "GStatic.com",
+            ".gstatic.com",
+            "*.gstatic.com",
+            " gstatic.com ",
+        ] {
+            let rule = format!("{{ suffix = \"{written}\" }}");
+            assert!(hits(&rule, "https://gstatic.com/"), "{written}");
+            assert!(hits(&rule, "https://fonts.gstatic.com/"), "{written}");
+        }
+        assert!(hits(r#"{ suffix = "例え.jp" }"#, "https://www.例え.jp/"));
+        assert!(hits(r#"{ suffix = "192.168.0.1" }"#, "http://192.168.0.1/"));
         assert!(hits(
-            &matcher(r#"{"suffix":"gstatic.com"}"#),
-            "https://gstatic.com/x"
+            r#"{ suffix = "[2001:db8::1]" }"#,
+            "http://[2001:db8::1]/"
         ));
     }
 
     #[test]
-    fn suffix_matches_subdomain() {
+    fn a_wildcard_replaces_one_part_of_a_host() {
+        let below = r#"{ wildcard = "*.Google.com" }"#;
+        assert!(hits(below, "https://x.google.com/y"));
+        assert!(!hits(below, "https://google.com/y"));
+        assert!(!hits(below, "https://x.y.google.com/"));
+        let middle = r#"{ wildcard = "ads.*.com" }"#;
+        assert!(hits(middle, "https://ads.foo.com/x"));
+        assert!(!hits(middle, "https://ads.foo.bar.com/x"));
+        assert!(!hits(middle, "https://adsxfoo.com/"));
         assert!(hits(
-            &matcher(r#"{"suffix":"gstatic.com"}"#),
-            "https://fonts.gstatic.com/x"
+            r#"{ wildcard = "192.168.*.1" }"#,
+            "http://192.168.7.1/"
         ));
     }
 
     #[test]
-    fn suffix_rejects_substring_prefix() {
-        assert!(!hits(
-            &matcher(r#"{"suffix":"gstatic.com"}"#),
-            "https://notgstatic.com/x"
-        ));
-    }
-
-    #[test]
-    fn suffix_rejects_evil_suffix() {
-        assert!(!hits(
-            &matcher(r#"{"suffix":"gstatic.com"}"#),
-            "https://gstatic.com.evil/x"
-        ));
-    }
-
-    #[test]
-    fn suffix_matches_with_port() {
+    fn an_address_pattern_covers_the_whole_address() {
+        let site = r#"{ url_wildcard = "https://ipecho.io/*" }"#;
+        assert!(hits(site, "https://ipecho.io"));
+        assert!(hits(site, "https://ipecho.io/tools/q-data.json?a=b"));
+        assert!(!hits(site, "http://ipecho.io/"));
+        let folder = r#"{ url_wildcard = "https://ipecho.io/tools/*" }"#;
+        assert!(hits(folder, "https://ipecho.io/tools/"));
+        assert!(!hits(folder, "https://ipecho.io/tools"));
+        assert!(!hits(folder, "https://ipecho.io/old/tools/a"));
+        let query = r#"{ url_wildcard = "*/count?id=*" }"#;
+        assert!(hits(query, "http://example.com/count?id=1"));
+        assert!(!hits(query, "http://example.com/coun?id=1"));
         assert!(hits(
-            &matcher(r#"{"suffix":"gstatic.com"}"#),
-            "https://gstatic.com:443/x"
-        ));
-    }
-
-    // --- wildcard ------------------------------------------------------------
-
-    #[test]
-    fn wildcard_matches_subdomain() {
-        assert!(hits(
-            &matcher(r#"{"wildcard":"*.google.com"}"#),
-            "https://x.google.com/y"
+            r#"{ url_wildcard = "http*://a.example/" }"#,
+            "https://a.example/"
         ));
     }
 
     #[test]
-    fn wildcard_strict_excludes_apex() {
-        assert!(!hits(
-            &matcher(r#"{"wildcard":"*.google.com"}"#),
-            "https://google.com/y"
-        ));
-    }
-
-    #[test]
-    fn wildcard_middle_label() {
-        assert!(hits(
-            &matcher(r#"{"wildcard":"ads.*.com"}"#),
-            "https://ads.foo.com/x"
-        ));
-    }
-
-    #[test]
-    fn wildcard_does_not_cross_dot() {
-        assert!(!hits(
-            &matcher(r#"{"wildcard":"ads.*.com"}"#),
-            "https://ads.foo.bar.com/x"
-        ));
-    }
-
-    // --- url_wildcard --------------------------------------------------------
-
-    #[test]
-    fn url_wildcard_matches_path_segment() {
-        assert!(hits(
-            &matcher(r#"{"url_wildcard":"https://example.com/api/*"}"#),
-            "https://example.com/api/foo"
-        ));
-    }
-
-    #[test]
-    fn url_wildcard_crosses_slash() {
-        assert!(hits(
-            &matcher(r#"{"url_wildcard":"https://example.com/api/*"}"#),
-            "https://example.com/api/foo/bar"
-        ));
-    }
-
-    #[test]
-    fn url_wildcard_matches_deep_path() {
-        assert!(hits(
-            &matcher(r#"{"url_wildcard":"https://ipecho.io/*"}"#),
-            "https://ipecho.io/tools/q-data.json"
-        ));
-    }
-
-    #[test]
-    fn url_wildcard_covers_the_whole_address() {
-        let site = matcher(r#"{"url_wildcard":"https://ipecho.io/*"}"#);
-        assert!(hits(&site, "https://ipecho.io"));
-        assert!(!hits(&site, "http://ipecho.io/"));
-        let folder = matcher(r#"{"url_wildcard":"https://ipecho.io/tools/*"}"#);
-        assert!(hits(&folder, "https://ipecho.io/tools/"));
-        assert!(!hits(&folder, "https://ipecho.io/tools"));
-        assert!(!hits(&folder, "https://ipecho.io/old/tools/a"));
+    fn a_regular_expression_may_match_anywhere() {
+        let rule = r#"{ url_regex = '/track/\d+$' }"#;
+        assert!(hits(rule, "https://example.com/track/12"));
+        assert!(!hits(rule, "https://example.com/track/12/more"));
     }
 
     /// The proxy sees every address with its port.
     #[test]
-    fn url_rules_do_not_see_the_usual_port() {
-        let rule = matcher(r#"{"url_regex":"^https://example\\.com/$"}"#);
-        assert!(hits(&rule, "https://example.com:443/"));
-        assert!(!hits(&rule, "https://example.com:8443/"));
+    fn rules_do_not_see_the_usual_port() {
+        let rule = r#"{ url_regex = '^https://example\.com/$' }"#;
+        assert!(hits(rule, "https://example.com:443/"));
+        assert!(!hits(rule, "https://example.com:8443/"));
     }
 
-    // --- url_regex -----------------------------------------------------------
+    #[test]
+    fn a_comment_does_not_count() {
+        let rule = r#"{ suffix = "example.com", comment = "ads" }"#;
+        assert!(hits(rule, "https://example.com/"));
+    }
 
     #[test]
-    fn url_regex_matches_user_pattern() {
-        assert!(hits(
-            &matcher(r#"{"url_regex":"^https://example\\.com/track/.*"}"#),
-            "https://example.com/track/abc"
-        ));
+    fn an_entry_has_exactly_one_field_that_pouch_knows() {
+        for entry in [
+            r#""example.com""#,
+            "{}",
+            "5",
+            r#"{ sufix = "example.com" }"#,
+            r#"{ suffix = "" }"#,
+            "{ suffix = 5 }",
+            r#"{ comment = "ads" }"#,
+            r#"{ suffix = "a.example", wildcard = "*.b.example" }"#,
+        ] {
+            assert_eq!(read(entry).unwrap_err(), FORM, "{entry}");
+        }
+    }
+
+    #[test]
+    fn a_rule_that_can_never_apply_is_a_mistake() {
+        for (entry, reason) in [
+            (r#"{ suffix = "https://a.example" }"#, "is not a host"),
+            (r#"{ suffix = "a.example/path" }"#, "is not a host"),
+            (r#"{ suffix = "a.example:8080" }"#, "is not a host"),
+            (r#"{ suffix = "*" }"#, "is not a host"),
+            (r#"{ wildcard = "https://*.a.example" }"#, "is not a host"),
+            (r#"{ wildcard = "*.a.example/x" }"#, "is not a host"),
+            (r#"{ url_wildcard = "a.example/*" }"#, "never applies"),
+            (r#"{ url_wildcard = "ftp://a.example/*" }"#, "never applies"),
+            (
+                r#"{ url_regex = "(a" }"#,
+                "\u{201c}(a\u{201d} is not a regular expression: unclosed group.",
+            ),
+        ] {
+            let error = read(entry).unwrap_err();
+            assert!(error.contains(reason), "{entry}: {error}");
+        }
     }
 }

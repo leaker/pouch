@@ -353,49 +353,39 @@ pub fn run() {
             app.manage(geometry::Memory::load());
 
             // 3. Open a window for every address in the config file.
+            let mistakes = cfg.mistakes();
             for url in cfg.startup_urls {
                 if let Err(e) = window::open(app.handle(), url) {
                     tracing::error!(target: "hook", "[startup] no window: {e}");
                 }
             }
             if app.webview_windows().is_empty() {
-                match first_address(app.handle()) {
+                match first_address(app.handle(), mistakes) {
                     Some(url) => window::open(app.handle(), url)?,
                     None => {
                         tracing::info!(target: "hook", "[startup] no address to open; exiting");
                         std::process::exit(0)
                     }
                 };
+            } else if let Some(mistakes) = mistakes {
+                tauri::async_runtime::spawn(show_mistakes(app.handle().clone(), mistakes));
             }
 
             #[cfg(target_os = "macos")]
             tauri::async_runtime::spawn(mitm::old_root::remove(app.handle().clone()));
 
-            // 4. Silent update check ~5s after startup, then every 24h
-            //    while the app is running. The initial 5-second sleep
-            //    keeps the first check well clear of first-window paint
-            //    and the macOS MITM warm-up; the 24h tick after that
-            //    means long-lived sessions also notice fresh releases
-            //    (typical for users who park Pouch open for days).
-            //    The task itself is gated on `is_installed_layout()` +
-            //    `[updater] auto_check` *every* iteration, so toggling
-            //    `auto_check = false` in `hook.conf.toml` is honoured
-            //    without restart on the next 24h tick (and during the
-            //    initial check too). Dev / non-installed runs no-op.
-            //    See `updater::check_silent` for the full bail-out chain
-            //    and the macOS vs Windows split inside.
-            let updater_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                loop {
-                    updater::check_silent(updater_handle.clone()).await;
-                    // 24h = 86_400 s. We don't use a richer scheduler
-                    // (cron / dispatch_after) because the precision
-                    // demanded here is "roughly once a day" — drift
-                    // from machine sleep / suspend is harmless.
-                    tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
-                }
-            });
+            // 4. Look for an update soon after the first page, and then about
+            //    once a day for those who leave Pouch open.
+            if cfg.auto_check {
+                let app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    loop {
+                        updater::check_silent(app.clone()).await;
+                        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+                    }
+                });
+            }
 
             Ok(())
         })
@@ -443,26 +433,44 @@ fn before_exit(app: &AppHandle) {
 
 /// The config file names no address that opens, so ask for one.
 #[cfg(target_os = "macos")]
-fn first_address(_app: &AppHandle) -> Option<url::Url> {
-    prompt::welcome()
+fn first_address(_app: &AppHandle, mistakes: Option<String>) -> Option<url::Url> {
+    prompt::welcome(mistakes)
 }
 
 /// The config file names no address that opens, so say what to do about it.
 #[cfg(target_os = "windows")]
-fn first_address(app: &AppHandle) -> Option<url::Url> {
-    let open_folder = tauri::async_runtime::block_on(dialog::ask(
-        app,
-        "Pouch has no page to open",
-        "Add the address of a website to \"startup_urls\" in hook.conf.toml, then start Pouch again.",
-        "Open Folder",
-        "Close",
-    ));
-    if open_folder {
+fn first_address(app: &AppHandle, mistakes: Option<String>) -> Option<url::Url> {
+    let todo = match mistakes {
+        Some(mistakes) => {
+            format!("There are mistakes in hook.conf.toml:\n\n{mistakes}\n\nCorrect the file")
+        }
+        None => "Add the address of a website to \"startup_urls\" in hook.conf.toml".to_owned(),
+    };
+    let message = format!("{todo}, then start Pouch again.");
+    let question = ask_to_open_folder(app, "Pouch has no page to open", &message);
+    tauri::async_runtime::block_on(question);
+    None
+}
+
+/// Tell the user what is wrong in `hook.conf.toml`.
+async fn show_mistakes(app: AppHandle, mistakes: String) {
+    let again = if cfg!(target_os = "macos") {
+        "choose View > Reload from Config"
+    } else {
+        "start Pouch again"
+    };
+    let message =
+        format!("{mistakes}\n\nPouch uses the rest of the file. After correcting it, {again}.");
+    ask_to_open_folder(&app, "Mistakes in hook.conf.toml", &message).await;
+}
+
+/// Show a message about `hook.conf.toml` with a way to get to the file.
+async fn ask_to_open_folder(app: &AppHandle, title: &str, message: &str) {
+    if dialog::ask(app, title, message, "Open Folder", "Close").await {
         if let Err(e) = util::reveal_pouch_folder() {
             tracing::warn!(target: "hook", "[startup] the folder did not open: {e}");
         }
     }
-    None
 }
 
 /// Reload by restarting the application. `hook.conf.toml` and
