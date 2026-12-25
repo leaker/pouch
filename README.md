@@ -228,6 +228,7 @@ Good to know when you make or edit files:
 - The address `https://example.com/blog/` is the file `overrides/example.com/blog/index.html`. Without the slash at the end, `https://example.com/blog` is a file called `blog`, with no extension.
 - A site with a port has a folder of its own: `http://nas.example:8080/` is `overrides/nas.example_8080/`.
 - A file you make yourself needs no sidecar. Save text as UTF-8.
+- The first time that Pouch uses one of your files, it adds a line to its [log file](#if-something-goes-wrong): `[overrides] in use: example.com/blog/index.html`. If that line is missing, the page asks for a file with another name, or `ignore_urls` covers the address.
 - The sidecar's `forwarded_headers` are the response headers that the page sees. Change them there, or write a sidecar with only the ones you need.
 - An empty file blocks a request.
 - If the page names a checksum for a file (`integrity="sha384-…"`), the browser refuses your version. Remove that attribute from the stashed HTML page.
@@ -244,7 +245,7 @@ Copy `hook.conf.toml`, `inject/` and `overrides/` from the data folder to the on
 
 ## If something goes wrong
 
-Pouch writes what it does to `logs/pouch.log` in its data folder, and keeps the log of the run before as `pouch-before.log`. Please [open an issue](https://github.com/leaker/pouch/issues) and attach the log of the run in which it happened. Queries, passwords and your user name are left out, but the log names your scripts and the sites that had problems, so have a look at it first.
+Pouch writes what it does to `logs/pouch.log` in its data folder, and keeps the log of the run before as `pouch-before.log`. Please [open an issue](https://github.com/leaker/pouch/issues) and attach the log of the run in which it happened. Queries, passwords and your user name are left out, but the log names your scripts, the files you have changed and the sites that had problems, so have a look at it first.
 
 ## Uninstall
 

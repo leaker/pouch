@@ -6,8 +6,9 @@
 //! only a cache: it steps back when the page wants live data, or when the site
 //! may have answered this request differently.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 
 use http::header::{self, AsHeaderName, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Response, StatusCode};
@@ -96,7 +97,21 @@ impl Request {
             stored.body.len(),
             if stored.edited { "edited" } else { "untouched" }
         );
+        if stored.edited {
+            self.tell_that_it_answers();
+        }
         answers.then_some(stored)
+    }
+
+    /// The log says once which files of the user's own are in use. Nothing else
+    /// shows whether a file has the right name.
+    fn tell_that_it_answers(&self) {
+        static TOLD: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+        let file = self.key.to_string();
+        let mut told = TOLD.lock().unwrap_or_else(PoisonError::into_inner);
+        if told.get_or_insert_default().insert(file) {
+            info!(target: "hook", "[overrides] in use: {}", self.key);
+        }
     }
 
     /// Whether an untouched copy is as good as the answer of the site.
