@@ -29,6 +29,13 @@ pub(crate) fn parse(typed: &str) -> Result<Url, AddressError> {
         // The parser takes the first folder of a file path for a host.
         None if typed.starts_with(['/', '.', '~']) => Err(invalid()),
         None => {
+            // The colon got lost.
+            for scheme in ["http", "https"] {
+                let rest = typed.strip_prefix(scheme);
+                if let Some(rest) = rest.filter(|rest| rest.starts_with("//")) {
+                    return Url::parse(&format!("{scheme}:{rest}")).map_err(|_| invalid());
+                }
+            }
             let mut url = Url::parse(&format!("http://{typed}")).map_err(|_| invalid())?;
             if !is_local(&url) {
                 url.set_scheme("https").map_err(|()| invalid())?;
@@ -84,6 +91,9 @@ mod tests {
         );
         assert_eq!(opens("http://example.com"), "http://example.com/");
         assert_eq!(opens("  HTTPS://Example.com \n"), "https://example.com/");
+        assert_eq!(opens("https//example.com/a"), "https://example.com/a");
+        assert_eq!(opens("http//example.com"), "http://example.com/");
+        assert_eq!(opens("https.example.com"), "https://https.example.com/");
     }
 
     #[test]
