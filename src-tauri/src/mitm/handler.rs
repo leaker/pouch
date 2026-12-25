@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode, Uri};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper_util::client::legacy as client;
 use hyper_util::rt::TokioIo;
 use tokio::sync::Semaphore;
@@ -67,6 +67,9 @@ impl Proxy {
             Ok(res) => res,
             Err(e) => return failed(&uri, &e, is_page),
         };
+        if is_page && says_nothing(&res) {
+            return unexplained(&uri, res.headers(), res.status());
+        }
         if sent.elapsed() > *SLOW {
             warn!(target: "hook", "[mitm] {} ms until the answer from {url}", sent.elapsed().as_millis());
         }
@@ -128,16 +131,43 @@ fn is_page(headers: &HeaderMap) -> bool {
 fn failed(url: &Uri, error: &client::Error, is_page: bool) -> Response<Body> {
     let details = describe(error);
     warn!(target: "hook", "[mitm] no answer from {url}: {details}");
-    let mut response = Response::new(sites::empty());
+    let mut response = if is_page {
+        page(url, &reason(url, error), &details)
+    } else {
+        Response::new(sites::empty())
+    };
     *response.status_mut() = StatusCode::BAD_GATEWAY;
-    if is_page {
-        let html = failed_page::html(&url.to_string(), &reason(url, error), &details);
-        *response.body_mut() = sites::full(html);
-        let headers = response.headers_mut();
-        let html = HeaderValue::from_static("text/html; charset=utf-8");
-        headers.insert(header::CONTENT_TYPE, html);
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// An error for which the site sent no page. The window would stay empty.
+fn says_nothing(res: &Response<Answer>) -> bool {
+    let is_error = res.status().is_client_error() || res.status().is_server_error();
+    is_error && (res.body().is_end_stream() || res.body().size_hint().exact() == Some(0))
+}
+
+fn unexplained(url: &Uri, headers: &HeaderMap, status: StatusCode) -> Response<Body> {
+    let site = url.authority().map_or("The site", |site| site.as_str());
+    let reason = format!("{site} answered with an error and did not say more.");
+    let mut response = page(url, &reason, &status.to_string());
+    *response.status_mut() = status;
+    // The rest was for the page that is not there. These go on working.
+    for name in [header::SET_COOKIE, header::WWW_AUTHENTICATE] {
+        for value in headers.get_all(&name) {
+            response.headers_mut().append(&name, value.clone());
+        }
     }
+    response
+}
+
+/// A page of Pouch's own.
+fn page(url: &Uri, reason: &str, details: &str) -> Response<Body> {
+    let html = failed_page::html(&url.to_string(), reason, details);
+    let mut response = Response::new(sites::full(html));
+    let headers = response.headers_mut();
+    let html = HeaderValue::from_static("text/html; charset=utf-8");
+    headers.insert(header::CONTENT_TYPE, html);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
