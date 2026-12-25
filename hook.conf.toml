@@ -117,6 +117,14 @@ ignore_urls = [
 ]
 
 # -----------------------------------------------------------------------------
+# service_workers: whether pages may use service workers. Windows only.
+# -----------------------------------------------------------------------------
+# Pouch can neither save nor replace what a page loads through a service
+# worker, so pages do not get any, as on macOS, where web views have none. Set
+# this to true for a site that needs them, for example to work offline.
+service_workers = false
+
+# -----------------------------------------------------------------------------
 # [updater]: controls Pouch's built-in auto-update check.
 # -----------------------------------------------------------------------------
 # Pouch can check GitHub Releases for a newer build and prompt you. The

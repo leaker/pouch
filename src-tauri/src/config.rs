@@ -44,6 +44,7 @@ pub(crate) struct Config {
     /// be opened are left out.
     pub(crate) startup_urls: Vec<Url>,
     pub(crate) window_dimensions: WindowDimensions,
+    pub(crate) service_workers: bool,
 }
 
 /// On-disk schema for `hook.conf.toml`. Kept separate from `Config` so
@@ -56,6 +57,9 @@ struct ConfigFile {
     /// Optional window dimensions. Missing → [`WindowDimensions::default`].
     #[serde(default)]
     window_dimensions: Option<WindowDimensions>,
+    /// Whether pages may use service workers. Only Windows has them.
+    #[serde(default)]
+    service_workers: bool,
     /// Optional ignoreUrls list — see `hook/ignore_filter.rs` for the
     /// per-entry pattern syntax. Compiled into the global matcher set at
     /// startup; missing/empty all mean "no filtering".
@@ -200,6 +204,7 @@ pub(crate) fn load() -> Config {
                     if let Some(w) = parsed.window_dimensions {
                         config.window_dimensions = w;
                     }
+                    config.service_workers = parsed.service_workers;
                     for typed in parsed.startup_urls.unwrap_or_default() {
                         match address::parse(&typed) {
                             Ok(url) => config.startup_urls.push(url),
@@ -314,6 +319,13 @@ mod tests {
     fn config_file_tolerates_missing_startup_urls() {
         let parsed: ConfigFile = toml::from_str("").unwrap();
         assert!(parsed.startup_urls.is_none());
+    }
+
+    #[test]
+    fn service_workers_are_off_unless_asked_for() {
+        let parse = |text| toml::from_str::<ConfigFile>(text).unwrap().service_workers;
+        assert!(!parse(""));
+        assert!(parse("service_workers = true"));
     }
 
     /// Helper: TOML can't deserialise a bare scalar at the top level (every

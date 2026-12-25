@@ -360,7 +360,7 @@ pub fn run() {
                 rules.len(),
                 if dispatcher.is_some() { "WILL be" } else { "will NOT be" },
             );
-            app.manage(window::Settings::new(cfg.window_dimensions, dispatcher));
+            app.manage(window::Settings::new(&cfg, dispatcher));
             app.manage(geometry::Memory::load());
 
             // 3. Open a window for every address in the config file.

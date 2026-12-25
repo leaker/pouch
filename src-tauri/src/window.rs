@@ -20,7 +20,7 @@ use tauri::webview::{NewWindowFeatures, NewWindowResponse, PageLoadEvent, PageLo
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 use url::Url;
 
-use crate::config::WindowDimensions;
+use crate::config::{Config, WindowDimensions};
 use crate::geometry::{self, Placement};
 
 /// Title of a window that has nothing to show yet. A page that finishes
@@ -28,6 +28,18 @@ use crate::geometry::{self, Placement};
 const LOADING_TITLE: &str = "\u{23f3} Loading...";
 /// Title of a window whose page has neither a title nor a host name.
 const FALLBACK_TITLE: &str = "Pouch";
+
+/// Takes service workers away from pages on Windows, because what a page loads
+/// through one can be neither saved nor replaced. Sites get along without them:
+/// web views on macOS have none. One from an earlier version of Pouch is gone
+/// when its page loads the next time.
+const NO_SERVICE_WORKERS: &str = "\
+try {
+  navigator.serviceWorker.getRegistrations()
+    .then((workers) => workers.forEach((worker) => worker.unregister()))
+    .catch(() => {});
+} catch {}
+delete Navigator.prototype.serviceWorker;";
 
 /// Labels of windows that are placed the usual way start with this.
 const WINDOW: &str = "window-";
@@ -39,15 +51,18 @@ pub(crate) type Builder<'a> = WebviewWindowBuilder<'a, Wry, AppHandle>;
 /// What every window is built with. Managed as Tauri state.
 pub(crate) struct Settings {
     dimensions: WindowDimensions,
+    /// Whether pages may use service workers. Only Windows has them.
+    service_workers: bool,
     /// The `inject/` rules as one script; `None` without rules.
     inject_script: Option<String>,
     popups: Mutex<PopupLimiter>,
 }
 
 impl Settings {
-    pub(crate) fn new(dimensions: WindowDimensions, inject_script: Option<String>) -> Self {
+    pub(crate) fn new(config: &Config, inject_script: Option<String>) -> Self {
         Self {
-            dimensions,
+            dimensions: config.window_dimensions,
+            service_workers: config.service_workers,
             inject_script,
             popups: Mutex::default(),
         }
@@ -168,7 +183,11 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
         .on_document_title_changed(show_page_title)
         .on_page_load(show_progress)
         .on_new_window(move |url, features| open_for_page(&app_for_popups, url, features));
-    if let Some(script) = &app.state::<Settings>().inject_script {
+    let settings = app.state::<Settings>();
+    if cfg!(target_os = "windows") && !settings.service_workers {
+        builder = builder.initialization_script_for_all_frames(NO_SERVICE_WORKERS);
+    }
+    if let Some(script) = &settings.inject_script {
         builder = builder.initialization_script_for_all_frames(script);
     }
     builder

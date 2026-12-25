@@ -16,6 +16,10 @@
 //!   but the user has to put them there.
 //! - It tells nothing about a frame from another site that is itself inside a
 //!   frame from another site. Only the address of its page is intercepted.
+//! - It does not say whether an answer came from the site or was made up by a
+//!   service worker of the page. [`came_from_the_site`] finds out. As nothing
+//!   that passes through one can be saved, pages get no service workers unless
+//!   the user wants them (see `crate::window`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -146,6 +150,10 @@ unsafe fn on_response(
     let Some(request) = read_request(&sent)? else {
         return Ok(());
     };
+    if !came_from_the_site(&sent)? {
+        debug!(target: "hook", "not saved (not from the site): {}", read_url(&sent)?);
+        return Ok(());
+    }
     let response = args.Response()?;
     let mut status = 0;
     response.StatusCode(&mut status)?;
@@ -183,6 +191,26 @@ unsafe fn on_response(
         },
     ));
     response.GetContent(&read)
+}
+
+/// Whether the site sent the response to this request, as opposed to Pouch or a
+/// service worker of the page. Those can make up an answer for any address, so a
+/// page could leave a script of its own in the name of another site, to run
+/// there later.
+///
+/// Only the browser's network code adds these headers, once nobody else has
+/// answered, and pages cannot set them: `Host` with HTTP/1, `Sec-Fetch-Site`
+/// with https.
+unsafe fn came_from_the_site(request: &ICoreWebView2WebResourceRequest) -> Result<bool> {
+    let headers = request.Headers()?;
+    for name in [w!("Host"), w!("Sec-Fetch-Site")] {
+        let mut found = BOOL::default();
+        headers.Contains(name, &mut found)?;
+        if found.as_bool() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Make the web views ask again for files that their pages have loaded.
