@@ -210,9 +210,15 @@ fn first_address(_app: &AppHandle, mistakes: Option<String>) -> Option<url::Url>
     prompt::welcome(mistakes)
 }
 
-/// The config file names no address that opens, so say what to do about it.
+/// No window opened. The config file names no address for one, or this PC cannot
+/// show pages at all, so say what to do about it.
 #[cfg(target_os = "windows")]
 fn first_address(app: &AppHandle, mistakes: Option<String>) -> Option<url::Url> {
+    if let Err(e) = tauri::webview_version() {
+        tracing::error!(target: "hook", "[startup] no WebView2 runtime: {e}");
+        tauri::async_runtime::block_on(ask_for_runtime(app));
+        return None;
+    }
     let todo = match mistakes {
         Some(mistakes) => {
             format!("There are mistakes in hook.conf.toml:\n\n{mistakes}\n\nCorrect the file")
@@ -223,6 +229,20 @@ fn first_address(app: &AppHandle, mistakes: Option<String>) -> Option<url::Url> 
     let question = ask_to_open_folder(app, "Pouch has no page to open", &message);
     tauri::async_runtime::block_on(question);
     None
+}
+
+/// Windows 11 has the runtime, and most PCs with Windows 10 got it later.
+#[cfg(target_os = "windows")]
+async fn ask_for_runtime(app: &AppHandle) {
+    const DOWNLOADS: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+    let message = "Pouch shows pages with Microsoft's WebView2 Runtime, which is missing on this \
+                   PC. Install the \"Evergreen\" version from Microsoft, then start Pouch again.";
+    let title = "Pouch needs WebView2";
+    if dialog::ask(app, title, message, "Open Download Page", "Close").await {
+        if let Err(e) = open::that_detached(DOWNLOADS) {
+            tracing::warn!(target: "hook", "[startup] could not open {DOWNLOADS}: {e}");
+        }
+    }
 }
 
 /// Tell the user what is wrong in `hook.conf.toml`.
