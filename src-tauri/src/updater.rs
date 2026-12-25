@@ -5,13 +5,14 @@
 //! signatures are in `tauri.conf.json`. On Windows, Pouch only says that there
 //! is a new version and how to get it.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+use crate::util::now;
 use crate::{dialog, storage};
 
 #[cfg(target_os = "macos")]
@@ -80,11 +81,6 @@ fn put_off(version: &str) {
     info!(target: "hook", "[updater] v{version} is put off");
     let version = version.to_owned();
     storage::set(ASKED, &Asked { version, at: now() });
-}
-
-fn now() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.map_or(0, |since| since.as_secs())
 }
 
 fn open_in_browser(url: &str) {
@@ -201,7 +197,7 @@ mod macos {
         let title = format!("Pouch v{version} is installed");
         let message = "Restart Pouch to use it. That closes the pages you have open. \
                        Otherwise the new version starts the next time you open Pouch.";
-        if !dialog::ask(app, &title, message, "Restart", "Later").await {
+        if !dialog::ask_out_of_the_blue(app, &title, message, "Restart", "Later").await {
             return put_off(version);
         }
         let handle = app.clone();

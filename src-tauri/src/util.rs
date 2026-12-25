@@ -1,6 +1,7 @@
-//! Where the files of the user are, and how to print a path.
+//! Where the files of the user are, how to print a path, and what time it is.
 
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The files and folders that belong to the user.
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +87,12 @@ pub(crate) fn user_data_path(kind: UserDataKind) -> Option<PathBuf> {
     let folder = windows_appdata_dir();
     let folder = folder.or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from))?;
     Some(folder.join(kind.name()))
+}
+
+/// The time in seconds since 1970, for the storage.
+pub(crate) fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs())
 }
 
 /// `p` the way it reads best in the log: absolute, without `.` and `..`. The

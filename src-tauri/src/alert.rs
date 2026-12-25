@@ -33,6 +33,20 @@ pub(crate) fn new(
     alert
 }
 
+/// [`new`], but Return presses nothing.
+pub(crate) fn without_default(
+    mtm: MainThreadMarker,
+    title: &str,
+    message: &str,
+    buttons: &[&str],
+) -> Retained<NSAlert> {
+    let alert = new(mtm, title, message, buttons);
+    if let Some(first) = alert.buttons().firstObject() {
+        first.setKeyEquivalent(ns_string!(""));
+    }
+    alert
+}
+
 /// Show an SF Symbol in place of the app's icon.
 pub(crate) fn set_symbol(alert: &NSAlert, name: &str) {
     let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
