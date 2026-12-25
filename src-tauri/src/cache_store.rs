@@ -610,7 +610,7 @@ fn type_of_markup(body: &[u8]) -> Option<&'static str> {
 }
 
 /// Content type of a file with this name, if the extension tells.
-fn type_of_name(name: &str) -> Option<&'static str> {
+pub fn type_of_name(name: &str) -> Option<&'static str> {
     let (_, extension) = name.rsplit_once('.')?;
     Some(match extension.to_ascii_lowercase().as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
@@ -626,16 +626,22 @@ fn type_of_name(name: &str) -> Option<&'static str> {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "avif" => "image/avif",
+        "bmp" => "image/bmp",
         "ico" => "image/x-icon",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
         "otf" => "font/otf",
+        "eot" => "application/vnd.ms-fontobject",
         "wasm" => "application/wasm",
         "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
         "ogg" => "audio/ogg",
         "wav" => "audio/wav",
-        "mp4" => "video/mp4",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
         "webm" => "video/webm",
         "pdf" => "application/pdf",
         _ => return None,

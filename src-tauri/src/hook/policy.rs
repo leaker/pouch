@@ -4,14 +4,18 @@
 //!
 //! A file that the user made or changed always answers. An untouched copy is
 //! only a cache: it steps back when the page wants live data, or when the site
-//! may have answered this request differently.
+//! may have answered this request differently. Unless the user switches
+//! `static_files_only` off, Pouch keeps copies of static files only, so that
+//! sites work as in any browser; see [`Request::not_static`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use http::header::{self, AsHeaderName, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Response, StatusCode};
+use time::format_description::well_known::{Rfc2822, Rfc3339};
+use time::OffsetDateTime;
 use tracing::{debug, info, warn};
 use url::{Host, Url};
 
@@ -55,11 +59,20 @@ const NOT_REPLAYED: &[&str] = &[
     "pragma",
 ];
 
+/// `static_files_only` of `hook.conf.toml`, once that has been read.
+static STATIC_FILES_ONLY: OnceLock<bool> = OnceLock::new();
+
+/// Whether to keep copies of static files only, from now on.
+pub fn set_static_files_only(on: bool) {
+    let _ = STATIC_FILES_ONLY.set(on);
+}
+
 /// A request that Pouch has a say in.
 #[derive(Debug, Clone)]
 pub struct Request {
     key: CacheKey,
     headers: HeaderMap,
+    static_files_only: bool,
 }
 
 impl Request {
@@ -82,6 +95,7 @@ impl Request {
         Some(Self {
             key,
             headers: headers.clone(),
+            static_files_only: STATIC_FILES_ONLY.get().is_some_and(|on| *on),
         })
     }
 
@@ -117,6 +131,8 @@ impl Request {
     /// Whether an untouched copy is as good as the answer of the site.
     fn fits(&self, copy: &Metadata) -> bool {
         !self.wants_live_data()
+            // Saved by an older version, or while `static_files_only` was off.
+            && !(self.static_files_only && self.not_static(copy).is_some())
             && self.unwelcome_origin(copy).is_none()
             && copy
                 .vary
@@ -138,6 +154,32 @@ impl Request {
             || self.headers.contains_key(header::AUTHORIZATION)
     }
 
+    /// Why a copy of this file could keep the site from working, if it could:
+    /// the site forbids to keep it, or it is a page or data, which change.
+    ///
+    /// Servers also make up scripts and pictures as they are asked for them,
+    /// such as the picture of a captcha. So the address has to look like that of
+    /// a file, or the site has to say that it can be used again.
+    fn not_static(&self, file: &Metadata) -> Option<&'static str> {
+        let headers = header_map(&file.forwarded_headers);
+        let reusable = reusable(&headers, &file.saved_at);
+        if reusable == Some(false) || file.vary.contains_key("*") {
+            return Some("the site forbids it");
+        }
+        let segments = self.key.url().path_segments();
+        let name = segments.and_then(Iterator::last).unwrap_or_default();
+        let is_named = cache_store::type_of_name(name).is_some_and(is_building_block);
+        let content_type = file.content_type.as_deref().unwrap_or_default();
+        let is_static = match without_parameters(content_type).as_str() {
+            // The server does not know the type.
+            "" | "application/octet-stream" | "binary/octet-stream" => is_named,
+            // The list of the parts of a live stream.
+            essence if essence.ends_with("mpegurl") => false,
+            essence => is_building_block(essence) && (is_named || reusable == Some(true)),
+        };
+        (!is_static).then_some("not a static file")
+    }
+
     /// The site of the page that asks, if the headers saved with the file keep
     /// that site out. The web view only names it for requests that follow CORS.
     fn unwelcome_origin(&self, saved: &Metadata) -> Option<&HeaderValue> {
@@ -151,18 +193,9 @@ impl Request {
 
     /// The response for a file that [`Self::find`] returned.
     pub fn answer(&self, stored: Stored) -> Response<Vec<u8>> {
-        let mut headers = HeaderMap::new();
-        for (name, value) in &stored.metadata.forwarded_headers {
-            let name = name.to_ascii_lowercase();
-            if NOT_SAVED.contains(&name.as_str()) || NOT_REPLAYED.contains(&name.as_str()) {
-                continue;
-            }
-            if let (Ok(name), Ok(value)) = (
-                HeaderName::from_bytes(name.as_bytes()),
-                HeaderValue::from_str(value),
-            ) {
-                headers.append(name, value);
-            }
+        let mut headers = header_map(&stored.metadata.forwarded_headers);
+        for name in NOT_SAVED.iter().chain(NOT_REPLAYED) {
+            headers.remove(*name);
         }
         let content_type = stored.metadata.content_type.as_deref();
         if let Some(value) = content_type.and_then(|value| HeaderValue::from_str(value).ok()) {
@@ -247,7 +280,7 @@ impl Request {
             return Err("size");
         }
 
-        Ok(Metadata {
+        let metadata = Metadata {
             original_url: self.key.url().to_string(),
             content_type,
             etag: text(header::ETAG),
@@ -260,7 +293,11 @@ impl Request {
                 .collect(),
             vary: self.varying(headers),
             crc32: None,
-        })
+        };
+        match self.not_static(&metadata) {
+            Some(reason) if self.static_files_only => Err(reason),
+            _ => Ok(metadata),
+        }
     }
 
     /// Checksums of the request headers that this response depends on.
@@ -326,6 +363,40 @@ pub fn single_use(response: &HeaderMap) -> Option<&'static str> {
     ["no-store", "no-cache", "max-age=0", "s-maxage=0"]
         .into_iter()
         .find(|directive| has_directive(response, directive))
+}
+
+/// Whether the site lets a file be used again, if it says anything about that.
+/// `Cache-Control` counts before the older headers (RFC 9111, 5.3 and 5.4).
+fn reusable(response: &HeaderMap, received: &str) -> Option<bool> {
+    let allows = |directive: &&str| has_directive(response, directive);
+    if single_use(response).is_some() || has_directive(response, "private") {
+        return Some(false);
+    }
+    if ["max-age", "s-maxage", "immutable"].iter().any(allows) {
+        return Some(true);
+    }
+    if !response.contains_key(header::CACHE_CONTROL)
+        && tokens(response, header::PRAGMA).any(|token| token == "no-cache")
+    {
+        return Some(false);
+    }
+    // Many sites send `0`, or a day long ago.
+    let expires = response.get(header::EXPIRES)?.to_str().ok();
+    let expires = expires.and_then(|date| OffsetDateTime::parse(date, &Rfc2822).ok());
+    Some(expires > OffsetDateTime::parse(received, &Rfc3339).ok())
+}
+
+/// The headers of a sidecar, without those that make no sense.
+fn header_map(lines: &[(String, String)]) -> HeaderMap {
+    let lines = lines.iter().filter_map(|(name, value)| {
+        let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+        Some((name, HeaderValue::from_str(value).ok()?))
+    });
+    let mut headers = HeaderMap::new();
+    for (name, value) in lines {
+        headers.append(name, value);
+    }
+    headers
 }
 
 /// Whether any `Cache-Control` line contains `wanted`, which is either a name
@@ -845,6 +916,130 @@ mod tests {
         let name = HeaderValue::from_bytes("attachment; filename=\"\u{e9}.zip\"".as_bytes());
         foreign.insert(header::CONTENT_DISPOSITION, name.unwrap());
         assert_eq!(request.keep(StatusCode::OK, &foreign), Err("download"));
+    }
+
+    /// A request with `static_files_only = true`, the default.
+    fn get_static(url: &str) -> Request {
+        Request {
+            static_files_only: true,
+            ..get(url, &[])
+        }
+    }
+
+    #[test]
+    fn only_static_files_are_kept() {
+        const LONG: (&str, &str) = ("cache-control", "public, max-age=600");
+        let cases: &[(&str, Lines, bool)] = &[
+            ("app.js", &[SCRIPT], true),
+            ("app.js?v=2", &[SCRIPT], true),
+            ("site.css", &[("content-type", "text/css"), LONG], true),
+            ("logo.svg", &[("content-type", "image/svg+xml")], true),
+            ("a.woff2", &[("content-type", "font/woff2")], true),
+            // Servers that do not know the type.
+            ("a.woff2", &[], true),
+            (
+                "a.wasm",
+                &[("content-type", "application/octet-stream")],
+                true,
+            ),
+            ("a.png", &[("content-type", "binary/octet-stream")], true),
+            (
+                "a.dat",
+                &[("content-type", "application/octet-stream")],
+                false,
+            ),
+            ("a", &[LONG], false),
+            // Pages and data, whatever the site says about keeping them.
+            (
+                "",
+                &[("content-type", "text/html; charset=utf-8"), LONG],
+                false,
+            ),
+            ("a.html", &[("content-type", "text/html"), LONG], false),
+            (
+                "a.json",
+                &[("content-type", "application/json"), LONG],
+                false,
+            ),
+            ("a.txt", &[("content-type", "text/plain"), LONG], false),
+            (
+                "feed",
+                &[("content-type", "application/rss+xml"), LONG],
+                false,
+            ),
+            ("live", &[("content-type", "audio/x-mpegurl"), LONG], false),
+            // An error page in place of a script.
+            ("app.js", &[("content-type", "text/html"), LONG], false),
+            // Possibly made up for this one request, unless the site says more.
+            ("captcha", &[("content-type", "image/png")], false),
+            ("api.php?callback=f", &[SCRIPT], false),
+            ("photo/1", &[("content-type", "image/png"), LONG], true),
+            (
+                "photo/1",
+                &[
+                    ("content-type", "image/png"),
+                    ("expires", "Fri, 31 Dec 9999 23:59:59 GMT"),
+                ],
+                true,
+            ),
+        ];
+        for (name, response, expected) in cases {
+            let request = get_static(&format!("https://x.com/{name}"));
+            let kept = request.keep(StatusCode::OK, &map(response));
+            assert_eq!(kept.is_ok(), *expected, "{name} {response:?} {kept:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_site_forbids_is_not_kept() {
+        const PAST: (&str, &str) = ("expires", "Thu, 19 Nov 1981 08:52:00 GMT");
+        let forbidden: &[Lines] = &[
+            &[("pragma", "no-cache")],
+            &[("expires", "0")],
+            &[("expires", "-1")],
+            &[PAST],
+            &[("cache-control", "must-revalidate"), PAST],
+            &[("vary", "Accept, *")],
+        ];
+        let allowed: &[Lines] = &[
+            // The newer header counts.
+            &[("cache-control", "max-age=600"), PAST],
+            &[("cache-control", "public"), ("pragma", "no-cache")],
+            &[("vary", "Accept-Encoding")],
+        ];
+        for (cases, expected) in [
+            (forbidden, Err("the site forbids it")),
+            (allowed, Ok(SCRIPT.1.to_string())),
+        ] {
+            for case in cases {
+                let response = map(&[&[SCRIPT], *case].concat());
+                let kept = |request: Request| {
+                    let metadata = request.keep(StatusCode::OK, &response)?;
+                    Ok(metadata.content_type.unwrap_or_default())
+                };
+                assert_eq!(kept(get_static(URL)), expected, "{case:?}");
+                assert!(kept(get(URL, &[])).is_ok(), "{case:?}");
+            }
+        }
+    }
+
+    /// Those from an older version, or from before `static_files_only`.
+    #[test]
+    fn other_copies_only_come_back_edited() {
+        for (response, answers) in [
+            (&[SCRIPT] as Lines, true),
+            (&[SCRIPT, ("expires", "0")], false),
+            (&[("content-type", "text/html")], false),
+            (&[("content-type", "application/json")], false),
+        ] {
+            let (folder, cache) = cache_with(&get(URL, &[]), b"site", response);
+            assert!(get(URL, &[]).find(&cache).is_some(), "{response:?}");
+            let found = get_static(URL).find(&cache);
+            assert_eq!(found.is_some(), answers, "{response:?}");
+            edit(&folder);
+            let found = get_static(URL).find(&cache);
+            assert_eq!(found.unwrap().body, b"edited", "{response:?}");
+        }
     }
 
     #[test]

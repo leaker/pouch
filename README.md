@@ -12,7 +12,7 @@ Pouch turns any web page into a standalone desktop app on macOS and Windows, the
 - Run any web page as a standalone desktop app — one entry in a config file, no wrapper code to write.
 - Open multiple pages at once; each gets its own window, all sharing the same cookies and storage.
 - Inject your own JavaScript with Tampermonkey-style `@match` rules — runs before the page's own scripts.
-- Replace the files a page loads (JS, CSS, images, HTML…), just by editing the copies on disk.
+- Replace the files a page loads (JS, CSS, images, fonts…), just by editing the copies on disk. Pages and JSON too, if you [say so](#replace-served-files-overrides).
 - Tweaks survive reloads automatically — no DevTools session to keep open, no rebuild step.
 - Skip the cache on chosen hosts or URL patterns (analytics, telemetry, CDNs) so they always hit the network.
 - Configure startup URLs, window size, and ignore rules in a single TOML file with inline docs.
@@ -116,6 +116,7 @@ Pouch writes a fully commented one on first launch and never changes it afterwar
 
 - `startup_urls` — the addresses to open at launch, a window for each. The windows share cookies and storage. You can leave out `https://` (`example.com`); a server on your computer or local network then opens with `http` (`localhost:3000`).
 - `window_dimensions` — `"inherit"` (default; restore last session's geometry), `"default"` (1280×960), `"maximized"`, `"fullscreen"`, or `{ width = 1600, height = 1000 }`.
+- `static_files_only` — whether Pouch stashes only static files: scripts, styles, images, fonts, sound and video. Default `true`: pages, data and whatever a site forbids to keep come from the site each time, so most sites work as in any other browser. With `false`, Pouch stashes pages and data as well, for you to edit. See [Replace served files](#replace-served-files-overrides).
 - `ignore_urls` — URL patterns Pouch passes through without caching. Useful for analytics endpoints, font CDNs, or anything you don't want sitting in `overrides/`. Four match modes:
   - `suffix` — host suffix including the apex (`{ suffix = "gstatic.com" }` matches both `gstatic.com` and `fonts.gstatic.com`).
   - `wildcard` — host glob; `*` matches one label and does not cross `.` (`{ wildcard = "*.google.com" }` matches `fonts.google.com` but not `google.com`).
@@ -211,7 +212,7 @@ A safer default than `@match *` is `@match https://*`, which skips `about:blank`
 
 ### Replace served files (overrides)
 
-When a page loads a file for the first time, Pouch stashes it under `overrides/<host>/<path>`, with a small `.meta.json` sidecar holding the original headers. On the next load Pouch serves the file straight from disk — no network request.
+When a page loads a script, a style sheet, an image, a font, a sound or a video for the first time, Pouch stashes it under `overrides/<host>/<path>`, with a small `.meta.json` sidecar holding the original headers. On the next load Pouch serves the file straight from disk — no network request.
 
 ```
 overrides/
@@ -229,9 +230,19 @@ Two more names you may come across: when an address is both a page and a folder,
 
 To customize a response, edit the file on disk and reload. To fall back to the live response, delete the file (and its `.meta.json`) — Pouch will refetch and re-cache on the next load.
 
-Pouch goes on using a stashed file, also when the site has a newer one. If a page looks out of date, press `Shift+Cmd+R` (Windows: `Ctrl+Shift+R`): Pouch gets everything again that the page loads while it opens, and replaces the files that you have not changed. Files that the page asks for later on stay, and so do those that version 2.1.3 or an older one stashed. To get new ones, delete them or the folder of the site. For pages and data, Pouch also asks the site again when your cookies for it have changed, for example because you have signed in. Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
+To customize a page itself, or data such as JSON, set `static_files_only = false` in `hook.conf.toml`, restart Pouch and open the page once. If the site allows it, the file is then in `overrides/`, too; if not, make it yourself. Pouch always uses the files that you have changed or added, so you can set it back to `true` afterwards.
 
-Some things are not stashed: errors and redirects, answers to anything but `GET`, answers that the site does not want stored (`Cache-Control` with `private`, `no-store`, `no-cache` or `max-age=0`), streams, downloads, and files of more than 512 MB. If you want to replace one of them and its address has no `?`, make the file yourself. Pages from your own computer (`localhost`, `127.0.0.1`) load without Pouch in between.
+Pouch goes on using a stashed file, also when the site has a newer one. If a page looks out of date, press `Shift+Cmd+R` (Windows: `Ctrl+Shift+R`): Pouch gets everything again that the page loads while it opens, and replaces the files that you have not changed. Files that the page asks for later on stay, and so do those that version 2.1.3 or an older one stashed. To get new ones, delete them or the folder of the site. With `static_files_only = false`, this goes for pages and data, too; for those, Pouch also asks the site again when your cookies for it have changed, for example because you have signed in. Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
+
+Some things are never stashed: errors and redirects, answers to anything but `GET`, answers that the site does not want stored (`Cache-Control` with `private`, `no-store`, `no-cache` or `max-age=0`), streams, downloads, and files of more than 512 MB. With `static_files_only = true`, these are not stashed either:
+
+- pages and data, such as HTML, JSON and plain text;
+- answers that the site forbids to keep in an older way (`Expires` in the past, `Pragma: no-cache`) or with `Vary: *`;
+- scripts, images and the like that the server may have made for this one request: their address does not end like that of a file (`.js`, `.png`), and the site does not say how long they can be kept.
+
+Copies of these from an older version stay in `overrides/`, but Pouch does not use them, unless you have changed them.
+
+If you want to replace one of them and its address has no `?`, make the file yourself. Pages from your own computer (`localhost`, `127.0.0.1`) load without Pouch in between.
 
 Good to know when you make or edit files:
 
@@ -241,7 +252,7 @@ Good to know when you make or edit files:
 - The first time that Pouch uses one of your files, it adds a line to its [log file](#if-something-goes-wrong): `[overrides] in use: example.com/blog/index.html`. If that line is missing, the page asks for a file with another name, or `ignore_urls` covers the address.
 - The sidecar's `forwarded_headers` are the response headers that the page sees. Change them there, or write a sidecar with only the ones you need.
 - An empty file blocks a request.
-- If the page names a checksum for a file (`integrity="sha384-…"`), the browser refuses your version. Remove that attribute from the stashed HTML page.
+- If the page names a checksum for a file (`integrity="sha384-…"`), the browser refuses your version. Remove that attribute from the page, as described above.
 - If a page of another site loads a data file of yours, such as JSON, the file needs this sidecar: `{"forwarded_headers": [["Access-Control-Allow-Origin", "*"]]}`.
 
 On Windows, WebView2 limits what Pouch can reach:

@@ -42,7 +42,7 @@ http = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
-time = { version = "0.3", features = ["formatting", "macros"] }
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 # Checksums in the sidecars of cached files, to tell edited ones apart. Already
 # part of the build through `png`.
 crc32fast = "1"

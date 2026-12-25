@@ -3,7 +3,7 @@
 # =============================================================================
 #
 # This file controls Pouch's startup URLs, the initial window dimensions, and
-# the URL filter that bypasses the on-disk cache.
+# which files Pouch saves in overrides/ and which addresses it leaves alone.
 #
 # Resolved location depends on the build:
 #   - dev tree (`cargo dev`):        <repo>/hook.conf.toml
@@ -55,6 +55,23 @@ startup_urls = ["https://www.leelib.com"]
 #                — fixed logical-pixel inner size (DPR-independent), at least
 #                  100 by 100. A zero opens the window maximised.
 window_dimensions = "inherit"
+
+# -----------------------------------------------------------------------------
+# static_files_only: whether Pouch saves only static files in overrides/.
+# -----------------------------------------------------------------------------
+# What Pouch has saved, it uses from then on instead of asking the site.
+#
+# With true, that is scripts, styles, images, fonts, sound and video. Pages and
+# data such as JSON come from the site each time, and so does every file that
+# the site forbids to keep. Most sites then work as in any other browser.
+#
+# With false, Pouch saves pages and data as well, if the site allows it, so that
+# you can edit them. They then stay as they were when Pouch saved them, which
+# many sites do not cope with. To edit a page, set this to false, open the page
+# once, and change its file. Afterwards you can go back to true.
+#
+# Files in overrides/ that you have changed or added are always used.
+static_files_only = true
 
 # -----------------------------------------------------------------------------
 # ignore_urls: addresses that Pouch leaves alone. Pages get them from the

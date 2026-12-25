@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::address;
 use crate::hook::ignore_filter::{self, Rule};
+use crate::hook::policy;
 use crate::util::{pretty_path, user_data_path, UserDataKind};
 
 /// What the file says, with defaults for what it leaves out.
@@ -25,6 +26,8 @@ pub(crate) struct Config {
     pub(crate) window_dimensions: WindowDimensions,
     /// Whether pages may use service workers.
     pub(crate) service_workers: bool,
+    /// Whether to keep copies of static files only, or of pages and data, too.
+    static_files_only: bool,
     ignore_urls: Vec<Rule>,
     /// Whether to look for updates without being asked.
     pub(crate) auto_check: bool,
@@ -38,6 +41,7 @@ impl Default for Config {
             startup_urls: Vec::new(),
             window_dimensions: WindowDimensions::Mode(WindowDimensionsMode::Inherit),
             service_workers: false,
+            static_files_only: true,
             ignore_urls: Vec::new(),
             auto_check: true,
             problems: Vec::new(),
@@ -67,7 +71,8 @@ pub(crate) enum WindowDimensionsMode {
     Fullscreen,
 }
 
-/// Read the config file. Its `ignore_urls` apply from now on.
+/// Read the config file. Its rules for the copies in `overrides/` apply from
+/// now on.
 pub(crate) fn load() -> Config {
     warn_if_legacy_json_present();
     let mut config = candidate_config_paths()
@@ -89,6 +94,7 @@ pub(crate) fn load() -> Config {
         warn!(target: "hook", "[config] {problem}");
     }
     ignore_filter::set(std::mem::take(&mut config.ignore_urls));
+    policy::set_static_files_only(config.static_files_only);
     config
 }
 
@@ -96,10 +102,11 @@ pub(crate) fn load() -> Config {
 const CURLY_QUOTES: [char; 5] = ['\u{201c}', '\u{201d}', '\u{201e}', '\u{2018}', '\u{2019}'];
 
 /// Everything that can stand in the file.
-const SETTINGS: [&str; 6] = [
+const SETTINGS: [&str; 7] = [
     "startup_urls",
     "window_dimensions",
     "service_workers",
+    "static_files_only",
     "ignore_urls",
     "updater",
     "auto_check",
@@ -231,6 +238,12 @@ impl Reader {
                 }
                 return;
             }
+            (false, "static_files_only") => {
+                if let Some(on) = self.value(name, value, on_or_off) {
+                    self.config.static_files_only = on;
+                }
+                return;
+            }
             (false, "ignore_urls") => {
                 self.config.ignore_urls = self.list(name, value, Rule::new);
                 return;
@@ -243,9 +256,11 @@ impl Reader {
             }
             // Everything below [updater] belongs to it, up to the end of the
             // file, where one would add a setting.
-            (true, "startup_urls" | "window_dimensions" | "service_workers" | "ignore_urls") => {
-                "Move this up, above the line [updater].".into()
-            }
+            (
+                true,
+                "startup_urls" | "window_dimensions" | "service_workers" | "static_files_only"
+                | "ignore_urls",
+            ) => "Move this up, above the line [updater].".into(),
             (false, "auto_check") => "Move this down, below the line [updater].".into(),
             (false, "updater") => "Write auto_check = false below a line [updater].".into(),
             _ => match similar_setting(name) {
@@ -409,7 +424,7 @@ mod tests {
             let config = Config::read(text);
             assert!(config.startup_urls.is_empty() && config.ignore_urls.is_empty());
             assert_eq!(config.window_dimensions, INHERIT);
-            assert!(!config.service_workers && config.auto_check);
+            assert!(!config.service_workers && config.static_files_only && config.auto_check);
             assert_eq!(config.mistakes(), None, "{text}");
         }
     }
@@ -429,6 +444,7 @@ mod tests {
             "\u{feff}startup_urls = [\"a.example\", \"http://b.example/x\"]\r\n\
              window_dimensions = { width = 1280, height = 800 }\r\n\
              service_workers = true\r\n\
+             static_files_only = false\r\n\
              ignore_urls = [{ suffix = \"c.example\" }, { url_regex = '^x\\.' }]\r\n\
              [updater]\r\n\
              auto_check = false\r\n",
@@ -443,7 +459,7 @@ mod tests {
             config.window_dimensions,
             WindowDimensions::Size { width, height }
         );
-        assert!(config.service_workers && !config.auto_check);
+        assert!(config.service_workers && !config.static_files_only && !config.auto_check);
         assert_eq!(config.ignore_urls.len(), 2);
     }
 
