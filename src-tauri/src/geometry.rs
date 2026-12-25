@@ -17,7 +17,8 @@ use crate::window::Builder;
 
 /// A comfortable size for the kind of dashboard Pouch is used with.
 const DEFAULT_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 960.0);
-/// The smallest window a page can ask for, as in browsers.
+/// The smallest window that a page or the config file can ask for, as in
+/// browsers.
 const SMALLEST: f64 = 100.0;
 /// New windows open this far right of and below the one before.
 const STEP: f64 = 24.0;
@@ -299,7 +300,8 @@ impl Placement {
                 }
             }
             WindowDimensions::Size { width, height } if width > 0 && height > 0 => {
-                placement.size = LogicalSize::new(width.into(), height.into());
+                let [width, height] = [width, height].map(|side| f64::from(side).max(SMALLEST));
+                placement.size = LogicalSize::new(width, height);
             }
             WindowDimensions::Size { width, height } => {
                 tracing::warn!(
