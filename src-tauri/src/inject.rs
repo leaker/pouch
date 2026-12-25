@@ -262,6 +262,8 @@ fn script(place: &str, text: &str) -> Result<String, Unused> {
 ///
 /// - `*://` is any protocol.
 /// - `https://*.example.com/` is `example.com` and all hosts below it.
+/// - `<all_urls>` is every address that has a protocol.
+/// - `https://example.com` is the whole site, and `example.com/` as well.
 ///
 /// Otherwise `https://other.example/?://www.example.com/` would get the scripts
 /// for `*://www.example.com/*`, and so would a frame of that site with
@@ -269,9 +271,25 @@ fn script(place: &str, text: &str) -> Result<String, Unused> {
 fn globs(rule: &str) -> Vec<(String, usize)> {
     // JavaScript counts in UTF-16.
     let length = |text: &str| text.encode_utf16().count();
-    let Some((protocol, rest)) = rule.split_once("://") else {
-        return vec![(rule.to_owned(), 0)];
+    let names_no_path = |rule: &str| !rule.contains('/') && !rule.ends_with('*');
+    let is_page_of_no_site = ["about:", "blob:", "data:"]
+        .iter()
+        .any(|protocol| rule.starts_with(protocol));
+    let (protocol, rest) = match rule.split_once("://") {
+        Some(parts) => parts,
+        None if rule == "<all_urls>" => ("*", "*"),
+        None if rule.starts_with('*') || is_page_of_no_site => {
+            let mut all = vec![(rule.to_owned(), 0)];
+            // This may mean the end of an address or a site: `*.html`, `*.com`.
+            if rule.starts_with("*.") && names_no_path(rule) {
+                all.extend(globs(&format!("*://{rule}")));
+            }
+            return all;
+        }
+        None => ("*", rule),
     };
+    let whole_site = names_no_path(rest);
+    let rest = &format!("{rest}{}", if whole_site { "/*" } else { "" });
     match rest
         .strip_prefix("*.")
         .and_then(|rest| rest.split_once('/'))
@@ -282,7 +300,7 @@ fn globs(rule: &str) -> Vec<(String, usize)> {
                 (format!("{site}/{path}"), length(&site))
             })
             .into(),
-        None => vec![(rule.to_owned(), length(protocol))],
+        None => vec![(format!("{protocol}://{rest}"), length(protocol))],
     }
 }
 
@@ -523,6 +541,45 @@ mod tests {
                     "blob:https://www.example.com/abc",
                 ],
             ),
+            (
+                "<all_urls>",
+                &["https://example.com/", "http://localhost:3000/a"],
+                &["about:blank", "about:blank#://a.example.com/"],
+            ),
+            (
+                "https://example.com",
+                &["https://example.com/", "https://example.com/a?b"],
+                &["https://example.com.other.example/", "http://example.com/"],
+            ),
+            (
+                "*://*.example.com",
+                &["https://example.com/", "http://a.example.com/b"],
+                &["https://example.com.other.example/"],
+            ),
+            (
+                "localhost:3000",
+                &["http://localhost:3000/", "http://localhost:3000/a"],
+                &[
+                    "http://localhost:30000/",
+                    "https://a.example/localhost:3000/",
+                ],
+            ),
+            (
+                "www.example.com/a*",
+                &["https://www.example.com/ab", "http://www.example.com/a"],
+                &["https://www.example.com/b"],
+            ),
+            (
+                "*.example.com",
+                &["https://a.example.com/", "https://example.com/b"],
+                &["https://other.example/a.example.com/"],
+            ),
+            (
+                "*.html",
+                &["https://example.com/a.html"],
+                &["https://example.com/a.html?b"],
+            ),
+            ("about:blank", &["about:blank"], &["about:blank#a"]),
             (
                 "https://*/a",
                 &["https://x.example/a", "https://x.example/b/a"],
