@@ -421,19 +421,14 @@ impl Cache {
 
         // No sidecar: the user put this file here, or lost the sidecar. Either
         // way it is what they want served.
-        let name = key.names.last()?;
-        if is_system_litter(name) {
+        if is_system_litter(key.names.last()?) {
             return None;
         }
-        Some(Stored {
-            body,
-            metadata: Metadata {
-                original_url: key.url.to_string(),
-                content_type: guess_content_type(name).map(str::to_string),
-                ..Metadata::default()
-            },
-            edited: true,
-        })
+        let metadata = Metadata {
+            original_url: key.url.to_string(),
+            ..Metadata::default()
+        };
+        Some(Stored::new(body, metadata, &path))
     }
 
     /// Store a response, unless its file already exists. With `refresh` it takes
@@ -530,13 +525,23 @@ fn free(folder: &Path, name: &str, marker: &str, is_taken: fn(&Path) -> bool) ->
 }
 
 impl Stored {
-    fn new(body: Vec<u8>, metadata: Metadata, path: &Path) -> Self {
+    fn new(body: Vec<u8>, mut metadata: Metadata, path: &Path) -> Self {
+        // Pouch always writes the time. Without it, the user made this file,
+        // and at most a sidecar with a few headers.
+        let is_the_users = metadata.crc32.is_none() && metadata.saved_at.is_empty();
         let edited = match metadata.crc32 {
+            _ if is_the_users => true,
             Some(saved) => metadata.checksum(&body) != saved,
-            // Pouch always writes the time, so the user made this sidecar.
-            None if metadata.saved_at.is_empty() => true,
             None => modified_apart(path, &sidecar_path(path)),
         };
+        if is_the_users && metadata.content_type.is_none() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            metadata.content_type = metadata
+                .header("content-type")
+                .or_else(|| type_of_name(&name))
+                .or_else(|| type_of_markup(&body))
+                .map(str::to_owned);
+        }
         Self {
             body,
             metadata,
@@ -589,9 +594,23 @@ fn is_system_litter(name: &str) -> bool {
             .any(|litter| name.eq_ignore_ascii_case(litter))
 }
 
-/// Content type for a body without a sidecar, judged by its extension. `None`
-/// lets the webview find out by itself.
-fn guess_content_type(name: &str) -> Option<&'static str> {
+/// Content type of a text that begins with a tag. The web view would take many
+/// for plain text, and the letters for those of another encoding. It finds out
+/// the type of anything else by itself.
+fn type_of_markup(body: &[u8]) -> Option<&'static str> {
+    let text = std::str::from_utf8(body).ok()?;
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if text.starts_with("<svg") {
+        Some("image/svg+xml")
+    } else if text.starts_with("<?xml") {
+        Some("application/xml")
+    } else {
+        text.starts_with('<').then_some("text/html; charset=utf-8")
+    }
+}
+
+/// Content type of a file with this name, if the extension tells.
+fn type_of_name(name: &str) -> Option<&'static str> {
     let (_, extension) = name.rsplit_once('.')?;
     Some(match extension.to_ascii_lowercase().as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
@@ -1072,6 +1091,54 @@ mod tests {
         );
         assert_eq!(load(&root, "https://x.com/.DS_Store"), None);
         assert_eq!(load(&root, "https://x.com/._mine.css"), None);
+    }
+
+    #[test]
+    fn files_of_the_user_have_a_content_type() {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("x.com")).unwrap();
+        let html = Some("text/html; charset=utf-8");
+        for (name, body, sidecar, expected) in [
+            ("page", "<h1>\u{732b}</h1>", None, html),
+            ("page.php", "\u{feff}\n<!-- x --><p>", None, html),
+            ("page.html", "cat", None, html),
+            ("picture", "<svg xmlns=''/>", None, Some("image/svg+xml")),
+            (
+                "feed",
+                "<?xml version='1.0'?>",
+                None,
+                Some("application/xml"),
+            ),
+            ("text", "cat <b>", None, None),
+            // The first sidecar is the one in README.md.
+            (
+                "data.json",
+                "{}",
+                Some(r#"{"forwarded_headers": [["Access-Control-Allow-Origin", "*"]]}"#),
+                Some("application/json"),
+            ),
+            (
+                "data",
+                "{}",
+                Some(r#"{"forwarded_headers": [["Content-Type", "text/x-cat"]]}"#),
+                Some("text/x-cat"),
+            ),
+            (
+                "own",
+                "<p>",
+                Some(r#"{"content_type": "text/plain"}"#),
+                Some("text/plain"),
+            ),
+        ] {
+            let file = root.path().join("x.com").join(name);
+            std::fs::write(&file, body).unwrap();
+            if let Some(sidecar) = sidecar {
+                std::fs::write(sidecar_path(&file), sidecar).unwrap();
+            }
+            let stored = read(&root, &format!("https://x.com/{name}")).unwrap();
+            assert!(stored.edited, "{name}");
+            assert_eq!(stored.metadata.content_type.as_deref(), expected, "{name}");
+        }
     }
 
     #[test]

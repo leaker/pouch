@@ -225,8 +225,9 @@ Some things are not stashed: errors and redirects, answers to anything but `GET`
 
 Good to know when you make or edit files:
 
-- A page is `index.html`: `https://example.com/blog/` is `overrides/example.com/blog/index.html`.
-- A file you make yourself needs no sidecar.
+- The address `https://example.com/blog/` is the file `overrides/example.com/blog/index.html`. Without the slash at the end, `https://example.com/blog` is a file called `blog`, with no extension.
+- A site with a port has a folder of its own: `http://nas.example:8080/` is `overrides/nas.example_8080/`.
+- A file you make yourself needs no sidecar. Save text as UTF-8.
 - The sidecar's `forwarded_headers` are the response headers that the page sees. Change them there, or write a sidecar with only the ones you need.
 - An empty file blocks a request.
 - If the page names a checksum for a file (`integrity="sha384-…"`), the browser refuses your version. Remove that attribute from the stashed HTML page.
