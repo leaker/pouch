@@ -157,6 +157,14 @@ impl CacheKey {
             && self.url.path() == stored.path()
             && query(&self.url) == query(&stored)
     }
+
+    /// Whether the site's response for this URL may change a file saved for
+    /// `original_url`. A forged http response must not touch one from https,
+    /// not even to say that it is still current.
+    pub fn may_renew(&self, original_url: &str) -> bool {
+        self.accepts(original_url)
+            && Url::parse(original_url).is_ok_and(|stored| stored.scheme() == self.url.scheme())
+    }
 }
 
 impl fmt::Display for CacheKey {
@@ -532,15 +540,15 @@ fn find(folder: &Path, names: &[String]) -> Option<PathBuf> {
         })
 }
 
-/// What is known about `file`, and what is in it, if it is a copy for `key` that
-/// Pouch saved and nobody has changed. Copies without a checksum do not count:
-/// they come from version 2.1.4 or before, and the times of the files prove
-/// little.
+/// What is known about `file`, and what is in it, if it is a copy that Pouch
+/// saved, that `key` may renew, and that nobody has changed. Copies without a
+/// checksum do not count: they come from version 2.1.4 or before, and the times
+/// of the files prove little.
 fn untouched_copy(key: &CacheKey, file: &Path) -> Option<(Metadata, Vec<u8>)> {
     let metadata = read_sidecar(file)?;
     let body = std::fs::read(file).ok()?;
     let is_untouched = metadata.crc32 == Some(metadata.checksum(&body));
-    (is_untouched && key.accepts(&metadata.original_url)).then_some((metadata, body))
+    (is_untouched && key.may_renew(&metadata.original_url)).then_some((metadata, body))
 }
 
 /// `name` in `folder`, or with `marker` if something else `is_taken`.

@@ -73,8 +73,8 @@ impl Proxy {
         }
 
         let (uri, is_page) = (req.uri().clone(), policy::is_page(req.headers()));
-        let asks_for_newer = outdated.as_ref().is_some_and(|(_, copy)| {
-            policy::Request::ask_for_newer(req.headers_mut(), &copy.metadata)
+        let asks_for_newer = outdated.as_ref().is_some_and(|(request, copy)| {
+            request.ask_for_newer(req.headers_mut(), &copy.metadata)
         });
         let sent = Instant::now();
         let res = self.sites.send(req.map(BodyExt::boxed_unsync)).await;

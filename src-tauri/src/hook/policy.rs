@@ -369,7 +369,7 @@ impl Request {
     /// far as that has a version, and the web view does not ask for one itself.
     /// Without another one, the site answers with "not modified".
     #[cfg(any(target_os = "macos", test))]
-    pub fn ask_for_newer(headers: &mut HeaderMap, copy: &Metadata) -> bool {
+    pub fn ask_for_newer(&self, headers: &mut HeaderMap, copy: &Metadata) -> bool {
         const CONDITIONS: [HeaderName; 5] = [
             header::IF_MATCH,
             header::IF_MODIFIED_SINCE,
@@ -377,7 +377,9 @@ impl Request {
             header::IF_RANGE,
             header::IF_UNMODIFIED_SINCE,
         ];
-        if CONDITIONS.iter().any(|name| headers.contains_key(name)) {
+        if CONDITIONS.iter().any(|name| headers.contains_key(name))
+            || !self.key.may_renew(&copy.original_url)
+        {
             return false;
         }
         for (name, version) in [
@@ -1266,12 +1268,13 @@ mod tests {
     #[test]
     fn only_a_newer_file_has_to_be_sent() {
         const DAY: &str = "Tue, 15 Dec 2026 00:00:00 GMT";
-        let asked = |headers: Lines, response: Lines| {
+        let asked_at = |url: &str, headers: Lines, response: Lines| {
             let copy = get(URL, &[]).keep(StatusCode::OK, &map(response)).unwrap();
             let mut headers = map(headers);
-            let asks = Request::ask_for_newer(&mut headers, &copy);
+            let asks = get(url, &[]).ask_for_newer(&mut headers, &copy);
             (asks, headers)
         };
+        let asked = |headers, response| asked_at(URL, headers, response);
         const VERSIONS: Lines = &[("etag", "W/\"1\""), ("last-modified", DAY)];
         let (asks, headers) = asked(&[("accept", "*/*")], VERSIONS);
         let expected = [
@@ -1284,6 +1287,32 @@ mod tests {
         // The web view has a version of its own.
         let own: Lines = &[("if-none-match", "\"2\"")];
         assert_eq!(asked(own, VERSIONS), (false, map(own)));
+        // Versions of files from https are nobody's business.
+        assert_eq!(asked_at(PLAIN_URL, &[], VERSIONS), (false, map(&[])));
+    }
+
+    /// The same file without TLS, where anyone on the network can answer.
+    const PLAIN_URL: &str = "http://x.com/app.js";
+
+    #[test]
+    fn http_does_not_change_what_came_from_https() {
+        const FOR_EVER: Lines = &[SCRIPT, ("cache-control", "max-age=4294967295")];
+        let (_folder, cache) = copy_from(700, &[SCRIPT, TEN_MINUTES]);
+        let before = get(URL, &[]).find(&cache).unwrap().metadata;
+        get_static(PLAIN_URL).confirm(&cache, &map(FOR_EVER));
+        for request in [
+            get_static(PLAIN_URL),
+            // As after a reload without the cache.
+            get(PLAIN_URL, &[("cache-control", "no-cache")]),
+        ] {
+            for body in [b"1", b"2"] {
+                let metadata = request.keep(StatusCode::OK, &map(FOR_EVER)).unwrap();
+                request.save(&cache, body, metadata);
+            }
+        }
+        let after = get(URL, &[]).find(&cache).unwrap();
+        assert_eq!((after.body, after.metadata), (b"1".to_vec(), before));
+        assert!(get_static(URL).find(&cache).is_none());
     }
 
     /// Those from an older version, or from before `static_files_only`.
