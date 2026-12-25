@@ -8,13 +8,21 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2FrameInfo2,
     ICoreWebView2NewWindowRequestedEventArgs as NewWindowArgs,
     ICoreWebView2NewWindowRequestedEventArgs3, COREWEBVIEW2_FRAME_KIND,
-    COREWEBVIEW2_FRAME_KIND_MAIN_FRAME,
+    COREWEBVIEW2_FRAME_KIND_MAIN_FRAME, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
 };
-use webview2_com::{take_pwstr, NewWindowRequestedEventHandler, WindowCloseRequestedEventHandler};
+use webview2_com::{
+    take_pwstr, AcceleratorKeyPressedEventHandler, NewWindowRequestedEventHandler,
+    WindowCloseRequestedEventHandler,
+};
 use windows::core::{Interface, Result, HSTRING, PWSTR};
 use windows::Win32::Foundation::RECT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_F5, VK_R, VK_SHIFT,
+};
 
 use crate::external;
+use crate::hook::renewal;
 
 /// Close `window` when its page calls `window.close()`. wry only takes the web
 /// view out of it, and an empty window would stay.
@@ -100,6 +108,43 @@ pub(crate) fn fit_popup(window: &WebviewWindow) {
                 ..bounds
             })?;
             controller.SetBounds(bounds)
+        }
+    });
+}
+
+/// Notice when the user reloads the page of `window` without the cache. WebView2
+/// does it by itself and tells only which keys were pressed.
+pub(crate) fn watch_for_reloads(window: &WebviewWindow) {
+    let label = window.label().to_owned();
+    with_view(window, move |view| {
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let (mut kind, mut key) = (COREWEBVIEW2_KEY_EVENT_KIND::default(), 0);
+            // SAFETY: WebView2 calls its handlers on the UI thread.
+            let (ctrl, shift) = unsafe {
+                args.KeyEventKind(&mut kind)?;
+                args.VirtualKey(&mut key)?;
+                // Negative while the key is down.
+                (
+                    GetKeyState(VK_CONTROL.0.into()) < 0,
+                    GetKeyState(VK_SHIFT.0.into()) < 0,
+                )
+            };
+            let renews = match VIRTUAL_KEY(key as u16) {
+                VK_R => ctrl && shift,
+                VK_F5 => ctrl || shift,
+                _ => false,
+            };
+            if renews && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN {
+                renewal::begin(&label);
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        // SAFETY: called on the UI thread with a live web view.
+        unsafe {
+            view.controller()
+                .add_AcceleratorKeyPressed(&handler, &mut token)
         }
     });
 }

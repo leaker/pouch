@@ -357,7 +357,7 @@ pub struct Stored {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
     Stored,
-    /// There already was a file. It may hold the user's changes, so it stays.
+    /// There already was a file.
     KeptExisting,
 }
 
@@ -436,18 +436,26 @@ impl Cache {
         })
     }
 
-    /// Store a response, unless its file already exists.
+    /// Store a response, unless its file already exists. With `refresh` it takes
+    /// the place of a copy that the user has surely not changed.
     pub fn write(
         &self,
         key: &CacheKey,
         body: &[u8],
         mut metadata: Metadata,
+        refresh: bool,
     ) -> std::io::Result<WriteOutcome> {
         /// Held while names are given to files and folders. A body never ends
         /// up next to the sidecar of another response, and a folder never
         /// where a body is about to be.
         static NAMING: Mutex<()> = Mutex::new(());
         let naming = || NAMING.lock().unwrap_or_else(PoisonError::into_inner);
+        metadata.crc32 = Some(metadata.checksum(body));
+        let checksum = metadata.crc32;
+        let stays = |file: &Path| {
+            let copy = untouched_copy(key, file);
+            !refresh || copy.is_none_or(|copy| copy.crc32 == checksum)
+        };
 
         let (name, folders) = key
             .names
@@ -455,7 +463,7 @@ impl Cache {
             .ok_or_else(|| std::io::Error::other("no name"))?;
         let folder = {
             let _naming = naming();
-            if find(&self.root, &key.names).is_some() {
+            if find(&self.root, &key.names).is_some_and(|file| stays(&file)) {
                 return Ok(WriteOutcome::KeptExisting);
             }
             let mut folder = self.root.to_path_buf();
@@ -465,15 +473,18 @@ impl Cache {
             std::fs::create_dir_all(&folder)?;
             folder
         };
-        metadata.crc32 = Some(metadata.checksum(body));
         let sidecar_file = temp_file_with(&folder, &serde_json::to_vec_pretty(&metadata)?)?;
         let body_file = temp_file_with(&folder, body)?;
 
         let _naming = naming();
-        if find(&self.root, &key.names).is_some() {
-            return Ok(WriteOutcome::KeptExisting);
-        }
-        let target = free(&folder, name, FILE_MARKER, Path::is_dir);
+        let target = match find(&self.root, &key.names) {
+            Some(file) if stays(&file) => return Ok(WriteOutcome::KeptExisting),
+            Some(file) => {
+                std::fs::remove_file(&file)?;
+                file
+            }
+            None => free(&folder, name, FILE_MARKER, Path::is_dir),
+        };
         // Sidecar first: if Pouch dies in between, a sidecar alone counts as
         // "not cached", while a body alone would be served without its headers.
         sidecar_file.persist(sidecar_path(&target))?;
@@ -497,6 +508,16 @@ fn find(folder: &Path, names: &[String]) -> Option<PathBuf> {
             _ if path.is_dir() => find(&path, rest),
             _ => None,
         })
+}
+
+/// What is known about `file`, if it is a copy for `key` that Pouch saved and
+/// nobody has changed. Copies without a checksum do not count: they come from
+/// version 2.1.4 or before, and the times of the files prove little.
+fn untouched_copy(key: &CacheKey, file: &Path) -> Option<Metadata> {
+    let metadata = read_sidecar(file)?;
+    let body = std::fs::read(file).ok()?;
+    let is_untouched = metadata.crc32 == Some(metadata.checksum(&body));
+    (is_untouched && key.accepts(&metadata.original_url)).then_some(metadata)
 }
 
 /// `name` in `folder`, or with `marker` if something else `is_taken`.
@@ -651,7 +672,14 @@ mod tests {
 
     /// Store `body` the way the proxy does: key and sidecar from the same URL.
     fn store(root: &TempDir, url: &str, body: &[u8]) -> WriteOutcome {
-        cache(root).write(&key(url), body, meta_for(url)).unwrap()
+        let cache = cache(root);
+        cache.write(&key(url), body, meta_for(url), false).unwrap()
+    }
+
+    /// The same for a reload that asks the site for everything again.
+    fn refresh(root: &TempDir, url: &str, body: &[u8]) -> WriteOutcome {
+        let cache = cache(root);
+        cache.write(&key(url), body, meta_for(url), true).unwrap()
     }
 
     fn read(root: &TempDir, url: &str) -> Option<Stored> {
@@ -831,7 +859,7 @@ mod tests {
             };
             let leaked = Cache::at(&root).read(&key).map(|stored| stored.body);
             assert_ne!(leaked.as_deref(), Some(&b"private"[..]), "{url}");
-            let _ = Cache::at(&root).write(&key, b"attacker", meta_for(url));
+            let _ = Cache::at(&root).write(&key, b"attacker", meta_for(url), false);
         }
 
         assert_eq!(
@@ -888,7 +916,9 @@ mod tests {
 
         meta.vary = [("x-tenant".to_string(), None)].into();
 
-        let outcome = cache(&root).write(&key(url), b"{}", meta.clone()).unwrap();
+        let outcome = cache(&root)
+            .write(&key(url), b"{}", meta.clone(), false)
+            .unwrap();
 
         assert_eq!(outcome, WriteOutcome::Stored);
         meta.crc32 = Some(0xFAA4_8C6F);
@@ -929,6 +959,42 @@ mod tests {
                 Some("text/javascript; charset=utf-8")
             );
         }
+    }
+
+    #[test]
+    fn a_refresh_replaces_untouched_copies_only() {
+        let root = TempDir::new().unwrap();
+        let url = "https://x.com/app.js";
+        let file = root.path().join("x.com/app.js");
+        let sidecar = sidecar_path(&file);
+
+        assert_eq!(refresh(&root, url, b"1"), WriteOutcome::Stored);
+        assert_eq!(refresh(&root, url, b"1"), WriteOutcome::KeptExisting);
+        assert_eq!(refresh(&root, url, b"2"), WriteOutcome::Stored);
+        let stored = read(&root, url).unwrap();
+        assert_eq!((&stored.body[..], stored.edited), (&b"2"[..], false));
+
+        // Another address that ends up at the same file.
+        let twin = CacheKey {
+            url: Url::parse("https://x.com/%61pp.js").unwrap(),
+            names: key(url).names,
+        };
+        let outcome = cache(&root).write(&twin, b"3", meta_for(twin.url.as_str()), true);
+        assert_eq!(outcome.unwrap(), WriteOutcome::KeptExisting);
+
+        // From version 2.1.4 or before.
+        let copy = std::fs::read(&sidecar).unwrap();
+        let mut old = stored.metadata;
+        old.crc32 = None;
+        std::fs::write(&sidecar, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(refresh(&root, url, b"3"), WriteOutcome::KeptExisting);
+
+        std::fs::write(&sidecar, &copy).unwrap();
+        std::fs::write(&file, b"edited").unwrap();
+        assert_eq!(refresh(&root, url, b"3"), WriteOutcome::KeptExisting);
+        std::fs::remove_file(&sidecar).unwrap();
+        assert_eq!(refresh(&root, url, b"3"), WriteOutcome::KeptExisting);
+        assert_eq!(load(&root, url).unwrap(), b"edited");
     }
 
     #[test]
@@ -1198,7 +1264,7 @@ mod tests {
                     let mut meta = meta_for(url);
                     meta.etag = Some(i.to_string());
                     cache
-                        .write(&key(url), i.to_string().as_bytes(), meta)
+                        .write(&key(url), i.to_string().as_bytes(), meta, false)
                         .unwrap();
                 });
             }

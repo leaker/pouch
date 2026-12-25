@@ -2,12 +2,14 @@
 //!
 //! - `policy` has the rules for what a file answers and what is saved.
 //! - `ignore_filter` has the addresses that the user excluded.
-//! - `platform` connects both to the web view on Windows. On macOS the proxy
+//! - `renewal` knows when the user wants everything anew.
+//! - `platform` connects them to the web view on Windows. On macOS the proxy
 //!   does that; see `crate::mitm`.
 
 pub mod ignore_filter;
 pub mod platform;
 pub mod policy;
+pub mod renewal;
 
 use tauri::AppHandle;
 

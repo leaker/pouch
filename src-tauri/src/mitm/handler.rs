@@ -21,7 +21,7 @@ use super::proxy::{describe, Proxy};
 use super::sites::{self, Answer, Body};
 use crate::cache_store::{Cache, Metadata};
 use crate::failed_page;
-use crate::hook::policy;
+use crate::hook::{policy, renewal};
 use crate::logging::TRAFFIC;
 
 /// Lists every request that a file answered.
@@ -42,10 +42,11 @@ static SLOW: LazyLock<Duration> = LazyLock::new(|| {
 static SAVING: Semaphore = Semaphore::const_new(4);
 
 impl Proxy {
-    pub(super) async fn answer(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
+    pub(super) async fn answer(self: Arc<Self>, mut req: Request<Incoming>) -> Response<Body> {
         if req.headers().contains_key(header::UPGRADE) {
             return self.open_socket(req).await;
         }
+        renewal::complete(req.headers_mut());
         let url = req.uri().to_string();
         let request = policy::Request::new(req.method(), &url, req.headers());
         if let Some(request) = &request {

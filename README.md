@@ -82,7 +82,7 @@ Press **F12** any time to open DevTools. On macOS, three buttons on the right of
 |---|---|---|
 | New window (asks for an address, remembers the last ones) | `Cmd+N` | – |
 | Reload the page | `Cmd+R` | `Ctrl+R`, `F5` |
-| Reload the page without the browser's cache | `Shift+Cmd+R` | `Ctrl+Shift+R`, `Ctrl+F5` |
+| Reload the page and get everything from the site again, except what you have edited | `Shift+Cmd+R` | `Ctrl+Shift+R`, `Ctrl+F5` |
 | Read `hook.conf.toml` again (restarts Pouch) | `Option+Cmd+R` | quit and start again |
 | Back, forward | `Cmd+[`, `Cmd+]` | `Alt+Left`, `Alt+Right` |
 | Zoom in, zoom out, actual size | `Cmd++`, `Cmd+-`, `Cmd+0` | `Ctrl++`, `Ctrl+-`, `Ctrl+0` |
@@ -219,7 +219,7 @@ Two more names you may come across: when an address is both a page and a folder,
 
 To customize a response, edit the file on disk and reload. To fall back to the live response, delete the file (and its `.meta.json`) — Pouch will refetch and re-cache on the next load.
 
-Pouch goes on using a stashed file until you delete it, also when the site has a newer one. If a page looks out of date, delete the folder of its host. Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
+Pouch goes on using a stashed file, also when the site has a newer one. If a page looks out of date, press `Shift+Cmd+R` (Windows: `Ctrl+Shift+R`): Pouch gets everything again that the page loads while it opens, and replaces the files that you have not changed. Files that the page asks for later on stay, and so do those that version 2.1.3 or an older one stashed. To get new ones, delete them or the folder of the site. Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
 
 Some things are not stashed: errors and redirects, answers to anything but `GET`, answers that the site does not want stored (`Cache-Control` with `private`, `no-store`, `no-cache` or `max-age=0`), streams, downloads, and files of more than 512 MB. If you want to replace one of them and its address has no `?`, make the file yourself. Pages from your own computer (`localhost`, `127.0.0.1`) load without Pouch in between.
 

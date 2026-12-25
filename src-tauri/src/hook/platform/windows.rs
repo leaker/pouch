@@ -45,7 +45,7 @@ use windows::Win32::System::Com::IStream;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use crate::cache_store::Cache;
-use crate::hook::{self, policy};
+use crate::hook::{self, policy, renewal};
 
 /// Answer `window`'s requests from `overrides/` where possible, and save what
 /// it loads. A window without the handlers still shows pages, so a failure is
@@ -351,7 +351,8 @@ unsafe fn read_request(
     if method != "GET" {
         return Ok(None);
     }
-    let headers = read_headers(&request.Headers()?.GetIterator()?)?;
+    let mut headers = read_headers(&request.Headers()?.GetIterator()?)?;
+    renewal::complete(&mut headers);
     Ok(policy::Request::new(
         &Method::GET,
         &read_url(request)?,

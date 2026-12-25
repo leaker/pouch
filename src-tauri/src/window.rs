@@ -109,6 +109,7 @@ pub(crate) fn open(app: &AppHandle, url: Url) -> tauri::Result<WebviewWindow> {
         crate::hook::platform::intercept_requests(&window);
         crate::webview2::close_with_page(&window);
         crate::webview2::follow_links_to_apps(&window);
+        crate::webview2::watch_for_reloads(&window);
         window.navigate(url)?;
     }
     geometry::remember(&window);
@@ -165,6 +166,7 @@ fn open_for_page(app: &AppHandle, url: Url, features: NewWindowFeatures) -> NewW
     {
         crate::webview2::close_with_page(&window);
         crate::webview2::follow_links_to_apps(&window);
+        crate::webview2::watch_for_reloads(&window);
         // WebView2 wants the handler added after it has been given the window.
         // That happens on this thread once this function has returned; from
         // another thread, the handler has to queue up behind it.
@@ -336,7 +338,10 @@ fn show_progress(window: WebviewWindow, page: PageLoadPayload<'_>) {
         #[cfg(target_os = "macos")]
         crate::browse::restore_zoom(&window, page.url());
         set_title(&window, LOADING_TITLE);
-    } else if is_waiting(&window) {
+        return;
+    }
+    crate::hook::renewal::end(window.label());
+    if is_waiting(&window) {
         set_title(&window, page.url().host_str().unwrap_or(FALLBACK_TITLE));
     }
 }

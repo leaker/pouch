@@ -11,6 +11,7 @@ use objc2_web_kit::WKWebView;
 use tauri::{AppHandle, Manager, WebviewWindow};
 use url::Url;
 
+use crate::hook::renewal;
 use crate::{find, storage};
 
 /// What the user can do with the page in a window.
@@ -18,7 +19,7 @@ use crate::{find, storage};
 pub(crate) enum Action {
     /// Files that were changed in `overrides/` and `inject/` count from here on.
     Reload,
-    /// The same, without what WebKit has kept from before.
+    /// The same, but the site has to send again what the user has not changed.
     ReloadFromOrigin,
     Back,
     Forward,
@@ -49,7 +50,10 @@ pub(crate) fn act(window: &WebviewWindow, action: Action) {
         unsafe {
             match action {
                 Action::Reload => view.reload_(sender),
-                Action::ReloadFromOrigin => view.reloadFromOrigin_(sender),
+                Action::ReloadFromOrigin => {
+                    renewal::begin(&label);
+                    view.reloadFromOrigin_(sender);
+                }
                 Action::Back => view.goBack_(sender),
                 Action::Forward => view.goForward_(sender),
                 Action::Zoom(zoom) => change_zoom(&app, view, zoom),

@@ -109,10 +109,15 @@ impl Request {
                 .all(|(name, checksum)| header_checksum(&self.headers, name) == *checksum)
     }
 
-    fn wants_live_data(&self) -> bool {
+    /// As when the user reloads a page without the cache.
+    fn wants_a_new_copy(&self) -> bool {
         has_directive(&self.headers, "no-cache")
-            || has_directive(&self.headers, "no-store")
             || tokens(&self.headers, header::PRAGMA).any(|token| token == "no-cache")
+    }
+
+    fn wants_live_data(&self) -> bool {
+        self.wants_a_new_copy()
+            || has_directive(&self.headers, "no-store")
             || tokens(&self.headers, header::ACCEPT)
                 .any(|accepted| without_parameters(&accepted) == "text/event-stream")
             || self.headers.contains_key(header::AUTHORIZATION)
@@ -283,7 +288,7 @@ impl Request {
             debug!(target: "hook", "not saved (empty): {}", self.key);
             return;
         }
-        match cache.write(&self.key, body, metadata) {
+        match cache.write(&self.key, body, metadata, self.wants_a_new_copy()) {
             Ok(WriteOutcome::Stored) => {
                 info!(target: TRAFFIC, "saved {} ({} bytes)", self.key, body.len());
             }
@@ -824,6 +829,22 @@ mod tests {
         }
         let untyped = get(URL, in_a_window).keep(StatusCode::OK, &map(&[]));
         assert!(untyped.is_ok());
+    }
+
+    #[test]
+    fn a_reload_without_the_cache_renews_untouched_copies() {
+        let (folder, cache) = cache_with(&get(URL, &[]), b"1", &[SCRIPT]);
+        let save = |headers: Lines, body: &[u8]| {
+            let request = get(URL, headers);
+            let metadata = request.keep(StatusCode::OK, &map(&[SCRIPT])).unwrap();
+            request.save(&cache, body, metadata);
+            get(URL, &[]).find(&cache).unwrap().body
+        };
+        assert_eq!(save(&[("cache-control", "max-age=0")], b"2"), b"1");
+        assert_eq!(save(&[("pragma", "no-cache")], b"3"), b"3");
+        assert_eq!(save(&[("cache-control", "no-cache")], b"4"), b"4");
+        edit(&folder);
+        assert_eq!(save(&[("cache-control", "no-cache")], b"5"), b"edited");
     }
 
     #[test]
