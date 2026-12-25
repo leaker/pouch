@@ -103,7 +103,7 @@ Pouch writes a fully commented one on first launch and never changes it afterwar
   - `url_wildcard` — full-URL glob; `*` matches any characters including `/`. Anchored at both ends.
   - `url_regex` — raw regex against the full URL; you control the anchors.
 - `service_workers` — whether pages may use service workers. Default `false`, because a page that loads its files through one may not show what you change in `overrides/`, and on Windows Pouch cannot stash those files either. Set it to `true` for a site that needs them, for example to work offline.
-- `updater.auto_check` — whether Pouch silently checks for updates ~5 seconds after launch and again every 24 hours. Default `true`. On macOS, setting it to `false` keeps the "Check for Updates…" menu item available for an on-demand check; on Windows there is no manual entry, so `false` means **no checks at all**.
+- `updater.auto_check` — whether Pouch looks for updates by itself. Default `true`. See [Updates](#updates).
 
 See the [sample `hook.conf.toml`](hook.conf.toml) at the project root for inline documentation on every field.
 
@@ -111,9 +111,9 @@ If something in the file is wrong, Pouch leaves out only that setting or list en
 
 ## Updates
 
-Pouch checks GitHub for new releases about five seconds after launch and again every 24 hours while the app is running. The check is silent — you only see a prompt if a newer version is published.
+Pouch looks for a new release on GitHub about five seconds after launch, and again every 24 hours while it is running. You only hear about it if there is one. Choose **Later**, and Pouch comes back to that version a day later at the earliest, however often you start it.
 
-You can disable both the post-startup check and the 24-hour re-check in `hook.conf.toml`:
+To switch these checks off, set this in `hook.conf.toml`:
 
 ```toml
 [updater]
@@ -122,18 +122,20 @@ auto_check = false
 
 ### macOS
 
-The Pouch menu hosts a **Check for Updates…** entry (right after About) for on-demand checks, and the entry remains available even with `auto_check = false`. When you accept the prompt, Pouch downloads the signed update and restarts. Your data in `~/Library/Application Support/Pouch/` is preserved across updates.
+**Update** downloads the new version while you go on; the title bar shows how far it is. Pouch checks the signature, puts the new version in place and asks before it restarts. Your data in `~/Library/Application Support/Pouch/` stays as it is.
+
+**Check for Updates…** in the Pouch menu looks at once, also with `auto_check = false`.
+
+Pouch cannot update a copy of itself that you opened straight from the disk image or the Downloads folder. Move it to the Applications folder first.
 
 ### Windows
 
-Pouch runs entirely in the background on Windows — there's no menu, no manual entry point. When the silent check finds a newer release you'll see a dialog automatically:
+Pouch tells you that there is a new version, and you update it yourself:
 
-- **Scoop install** — the dialog offers a **Copy command** button that copies `scoop update pouch` to your clipboard. Paste it in PowerShell to upgrade.
-- **Portable** (single `.exe` / `.zip`) — the dialog offers an **Open release page** button that opens the GitHub releases page in your default browser, where you can download the new `Pouch-<version>.exe` or `Pouch-<version>.zip` and replace your existing copy.
+- **Scoop** — **Copy command** puts `scoop update pouch` on your clipboard. Close Pouch, then paste it in PowerShell: Scoop does not update a program that is running.
+- **Portable** (`.exe` or `.zip`) — **Open releases page** opens the page in your browser. Download the new version, close Pouch and replace the file that the message names.
 
-Pouch never downloads or installs the update for you on Windows — this avoids broken installs from interrupted downloads and keeps your portable layout intact if you've placed `pouch.exe` somewhere specific.
-
-Because there's no menu fallback on Windows, setting `auto_check = false` disables update checks entirely; in that case visit the [releases page](https://github.com/leaker/pouch/releases/latest) yourself to grab a newer build.
+There is no menu on Windows, so with `auto_check = false` Pouch never looks. Have a look at the [releases page](https://github.com/leaker/pouch/releases/latest) from time to time.
 
 ## Customize a site
 

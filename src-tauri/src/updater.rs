@@ -1,493 +1,372 @@
-//! Tauri v2 updater integration: silent post-startup check + interactive
-//! menu-driven check.
+//! Looks for new versions of Pouch on GitHub.
 //!
-//! Behaviour on macOS: works for the `.app` bundle installed under
-//! `/Applications/` or `~/Applications/`. `cargo dev` and any other
-//! non-`.app` invocation bypass the silent path (the interactive path
-//! shows a release-page notice). Goes through `tauri-plugin-updater`:
-//! fetch latest.json -> verify signature -> download `.app.tar.gz` ->
-//! replace bundle -> restart. Unchanged in this revision.
-//!
-//! Behaviour on Windows: "soft" auto-update notice — Pouch checks but
-//! never downloads or installs. It deliberately does NOT use
-//! `tauri-plugin-updater::check()` because the manifest at
-//! `https://github.com/leaker/pouch/releases/latest/download/latest.json`
-//! has no `windows-x86_64` entry today (the macOS pubkey-signed
-//! `.app.tar.gz` is the only payload), so the plugin would reject every
-//! response. Instead we:
-//!
-//!   1. Fetch `latest.json` directly with `reqwest` (10s timeout).
-//!   2. Parse the `version` field and compare against
-//!      `CARGO_PKG_VERSION` via `semver::Version`.
-//!   3. If a newer version is available, detect the install style from
-//!      `current_exe()` (Scoop vs portable) and show a dialog with the
-//!      matching follow-up:
-//!        - Scoop: "Copy command" copies `scoop update pouch` to the
-//!          clipboard.
-//!        - Portable: "Open release page" launches the system browser
-//!          at the releases page.
-//!
-//! Any fetch / parse / compare failure logs at warn and silently bails —
-//! the user is never bothered by a transient network blip. Windows has
-//! no interactive entry point — the in-window menu bar is unregistered
-//! on Windows (it cluttered the title bar), so the silent startup + 24h
-//! background check is the only update path on Windows; on macOS the
-//! interactive ("Check for Updates…" menu) path additionally surfaces a
-//! "could not check" dialog on failure so the user gets feedback when
-//! they explicitly asked.
-//!
-//! The endpoint + signing pubkey live in `tauri.conf.json -> plugins.updater`;
-//! the user-facing on/off switch lives in `hook.conf.toml -> [updater]`:
-//! with `auto_check = false`, `lib.rs` never calls [`check_silent`]. Note
-//! that disabling `auto_check` on Windows means **no checks at all**: there
-//! is no menu fallback to trigger one manually.
+//! On macOS, `tauri-plugin-updater` downloads the new app, checks its signature
+//! and puts it in the place of this one; where it looks and the key for the
+//! signatures are in `tauri.conf.json`. On Windows, Pouch only says that there
+//! is a new version and how to get it.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
-#[cfg(target_os = "macos")]
-use tauri_plugin_updater::UpdaterExt;
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use crate::dialog;
+use crate::{dialog, storage};
 
-/// URL shown in the "auto-update unavailable" dialog so users on portable
-/// `.exe` / scoop / dev builds know where to grab the next release manually.
+#[cfg(target_os = "macos")]
+use macos::{find, offer};
+#[cfg(windows)]
+use windows::{find, offer};
+
 const RELEASES_URL: &str = "https://github.com/leaker/pouch/releases/latest";
 
-/// GitHub-hosted update manifest. Pouch's macOS updater plugin reads this
-/// same URL via the `endpoints` array in `tauri.conf.json`; the Windows
-/// path fetches it directly because the plugin would reject the manifest
-/// (no `windows-x86_64` entry). The release upload step always overwrites
-/// this file in the `releases/latest` virtual tag, so a single URL keeps
-/// working across releases.
-#[cfg(target_os = "windows")]
-const LATEST_JSON_URL: &str =
-    "https://github.com/leaker/pouch/releases/latest/download/latest.json";
+/// How long GitHub may keep Pouch waiting before the connection counts as dead,
+/// for example because the computer has slept.
+const PATIENCE: Duration = Duration::from_secs(30);
 
-/// Silent post-startup check. Spawned from the `lib.rs` setup closure
-/// behind a 5-second sleep so it never competes with first-window
-/// rendering / MITM warm-up, then re-armed every 24h. Bails on
-/// non-installed layouts (dev, portable .app).
-///
-/// Platform split inside:
-///   - macOS: full `tauri-plugin-updater` download-and-install flow.
-///   - Windows: lightweight "soft" notice — fetches latest.json directly,
-///     never downloads the binary itself.
-pub async fn check_silent(app: AppHandle) {
-    if !is_installed_layout() {
-        info!(target: "hook", "[updater] non-installed layout; skipping silent check");
+/// The version that has been installed since this one was started, and that
+/// takes over at the next start. Locked during a check: there is one at a time.
+static INSTALLED: Mutex<Option<String>> = Mutex::const_new(None);
+
+/// Look for an update without being asked. The user only hears about it if
+/// there is one.
+pub(crate) async fn check_silent(app: AppHandle) {
+    // A development build comes from the repository, not from a release.
+    if cfg!(debug_assertions) {
         return;
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        check_silent_macos(app).await;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        check_silent_windows(&app).await;
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = app;
-    }
-}
-
-/// macOS silent check — full plugin-driven download/install. Unchanged
-/// from the previous revision; extracted into its own function only so
-/// the dispatcher in [`check_silent`] reads cleanly.
-#[cfg(target_os = "macos")]
-async fn check_silent_macos(app: AppHandle) {
-    let updater = match app.updater() {
-        Ok(u) => u,
-        Err(e) => {
-            warn!(target: "hook", "[updater] updater plugin not available: {e}");
-            return;
-        }
+    let Ok(mut installed) = INSTALLED.try_lock() else {
+        return;
     };
-
-    match updater.check().await {
+    match find(&app).await {
         Ok(Some(update)) => {
-            info!(
-                target: "hook",
-                "[updater] silent check: new version available v{}",
-                update.version
-            );
-            prompt_and_install(&app, update).await;
-        }
-        Ok(None) => {
-            info!(target: "hook", "[updater] silent check: already on latest");
-        }
-        Err(e) => {
-            warn!(target: "hook", "[updater] silent check failed: {e}");
-        }
-    }
-}
-
-/// User-invoked check (from the macOS "Check for Updates…" menu entry).
-/// Always returns a dialog — "no update", "update available", or an error
-/// — so the user gets feedback regardless of outcome. Bypasses the
-/// `auto_check` preference because the user explicitly asked.
-///
-/// macOS-only: Windows has no in-window menu bar (it sat inside the
-/// title bar and cluttered the UI), so there is no manual trigger on
-/// Windows; the silent startup + 24h background loop (see
-/// [`check_silent`]) is the only update path there, and it prompts
-/// automatically when a newer release is published.
-#[cfg(target_os = "macos")]
-pub async fn check_interactive(app: AppHandle) {
-    if !is_installed_layout() {
-        // Portable .app / cargo dev — no auto-update wired up for these
-        // layouts. Point users at the releases page.
-        let message = format!(
-            "This build does not support auto-update.\n\n\
-             Download the latest release from:\n{RELEASES_URL}"
-        );
-        dialog::tell(&app, "Auto-update unavailable", &message).await;
-        return;
-    }
-
-    check_interactive_macos(app).await;
-}
-
-/// macOS interactive check — full plugin-driven flow. Unchanged behaviour
-/// from the previous revision; extracted only so the dispatcher in
-/// [`check_interactive`] reads cleanly.
-#[cfg(target_os = "macos")]
-async fn check_interactive_macos(app: AppHandle) {
-    let updater = match app.updater() {
-        Ok(u) => u,
-        Err(e) => {
-            warn!(target: "hook", "[updater] updater plugin not available: {e}");
-            let message = format!("Updater plugin not available:\n{e}");
-            dialog::tell(&app, "Update check failed", &message).await;
-            return;
-        }
-    };
-
-    match updater.check().await {
-        Ok(Some(update)) => {
-            prompt_and_install(&app, update).await;
-        }
-        Ok(None) => {
-            dialog::tell(
-                &app,
-                "No update available",
-                "You are running the latest version of Pouch.",
-            )
-            .await;
-        }
-        Err(e) => {
-            // Log the raw error for developer diagnostics but never
-            // surface it on the dialog. The common rc-cycle failure
-            // mode (`/releases/latest/download/latest.json` 404 because
-            // `/releases/latest/` skips prereleases and lands on a
-            // stable that predates the latest.json asset) yields the
-            // unhelpful "Could not fetch a valid release JSON from the
-            // remote" — soften that to a generic try-again message
-            // with an "Open release page" escape hatch.
-            warn!(target: "hook", "[updater] interactive check failed: {e}");
-            let proceed = dialog::ask(
-                &app,
-                "Update check failed",
-                "Could not check for updates right now. Try again later or visit the releases page.",
-                "Open release page",
-                "OK",
-            )
-            .await;
-            if proceed {
-                open_releases_page();
-            }
-        }
-    }
-}
-
-/// Open the releases page in the user's default browser.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn open_releases_page() {
-    match open::that_detached(RELEASES_URL) {
-        Ok(()) => info!(target: "hook", "[updater] opened {RELEASES_URL}"),
-        Err(e) => warn!(target: "hook", "[updater] could not open {RELEASES_URL}: {e}"),
-    }
-}
-
-/// Windows silent check. Fetches latest.json directly, compares, and
-/// silently shows the soft-notice dialog when a newer version is
-/// available. Failures (network, parse, semver) log at warn and bail —
-/// the user is never bothered.
-#[cfg(target_os = "windows")]
-async fn check_silent_windows(app: &AppHandle) {
-    let Some(latest_version) = fetch_latest_version().await else {
-        return;
-    };
-    let Some(current) = parse_version(env!("CARGO_PKG_VERSION"), "current") else {
-        return;
-    };
-    let Some(latest) = parse_version(&latest_version, "latest") else {
-        return;
-    };
-    if latest <= current {
-        info!(
-            target: "hook",
-            "[updater] silent check: already on latest (v{current} >= v{latest})"
-        );
-        return;
-    }
-    info!(
-        target: "hook",
-        "[updater] silent check: new version v{latest} available (current v{current})"
-    );
-    prompt_windows_update(app, latest_version).await;
-}
-
-/// Helper: parse a string to `semver::Version`, log at warn on failure
-/// (with a short `which` tag so the log line says whether the current or
-/// latest version failed), return `None` on failure so the caller can
-/// `let-else` bail. Used only by the Windows path.
-#[cfg(target_os = "windows")]
-fn parse_version(s: &str, which: &str) -> Option<semver::Version> {
-    match semver::Version::parse(s) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            warn!(
-                target: "hook",
-                "[updater] failed to parse {which} version {:?}: {}",
-                s,
-                e
-            );
-            None
-        }
-    }
-}
-
-/// The newest version according to `latest.json` on GitHub. A failure is only
-/// logged: the next check comes by itself.
-#[cfg(target_os = "windows")]
-async fn fetch_latest_version() -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Manifest {
-        version: String,
-    }
-    let manifest = async {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .user_agent(concat!("pouch-updater/", env!("CARGO_PKG_VERSION")))
-            .build()?
-            .get(LATEST_JSON_URL)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Manifest>()
-            .await
-    };
-    match manifest.await {
-        Ok(manifest) => Some(manifest.version),
-        Err(e) => {
-            warn!(target: "hook", "[updater] cannot read latest.json: {e}");
-            None
-        }
-    }
-}
-
-/// Show the "soft update" dialog on Windows. Branches on
-/// [`is_scoop_install`]:
-///   - Scoop: dialog says "Update with `scoop update pouch`" and offers
-///     a "Copy command" button that writes the command to the clipboard.
-///     We don't auto-launch PowerShell — that would either need an
-///     elevated prompt or pollute the user's shell history, and either
-///     way is more surprising than helpful.
-///   - Portable: dialog says "Download the latest release from GitHub"
-///     and offers "Open release page" which launches the default
-///     browser at `RELEASES_URL`.
-///
-/// Both flows END at the dialog. Pouch never downloads or installs the
-/// new build itself on Windows.
-#[cfg(target_os = "windows")]
-async fn prompt_windows_update(app: &AppHandle, version: String) {
-    let title = "Update available";
-
-    if is_scoop_install() {
-        let message = format!("Pouch v{version} is available. Update with:\n\nscoop update pouch");
-        if dialog::ask(app, title, &message, "Copy command", "Later").await {
-            let copied = arboard::Clipboard::new()
-                .and_then(|mut clipboard| clipboard.set_text("scoop update pouch"));
-            if let Err(e) = copied {
-                warn!(
-                    target: "hook",
-                    "[updater] clipboard write failed: {e}; falling back to release-page open"
-                );
-                open_releases_page();
+            let version = update.version.to_string();
+            if may_ask(storage::get(ASKED).as_ref(), &version, now()) {
+                offer(&app, update, &mut installed).await;
             } else {
-                info!(target: "hook", "[updater] copied scoop update command to clipboard");
+                info!(target: "hook", "[updater] v{version} is there, but it was put off");
             }
-        } else {
-            info!(target: "hook", "[updater] user deferred v{version} (scoop)");
         }
-    } else {
-        let message =
-            format!("Pouch v{version} is available. Download the latest release from GitHub.");
-        if dialog::ask(app, title, &message, "Open release page", "Later").await {
-            open_releases_page();
-        } else {
-            info!(target: "hook", "[updater] user deferred v{version} (portable)");
-        }
+        Ok(None) => info!(target: "hook", "[updater] this is the latest version"),
+        Err(e) => warn!(target: "hook", "[updater] could not look for updates: {e}"),
     }
 }
 
-/// Detect Scoop installs by looking for `\scoop\apps\pouch\` in the
-/// (case-insensitive) full path of `current_exe()`. Scoop installs land
-/// under `%USERPROFILE%\scoop\apps\pouch\current\pouch.exe` by default;
-/// users can move the Scoop root via `SCOOP` env, but the
-/// `\apps\<name>\` segment is fixed by Scoop's layout, so the substring
-/// check is robust. Anything else (incl. the portable .exe / .zip
-/// extraction) is treated as portable.
-#[cfg(target_os = "windows")]
-fn is_scoop_install() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let p = exe.to_string_lossy().to_lowercase();
-    p.contains("\\scoop\\apps\\pouch\\")
+/// The key of the last [`Asked`] in the storage.
+const ASKED: &str = "update_asked";
+
+/// When the user put off which update.
+#[derive(Debug, Serialize, Deserialize)]
+struct Asked {
+    version: String,
+    /// In seconds since 1970.
+    at: u64,
 }
 
-/// Shared "we found a new version" prompt → download → install → restart
-/// pipeline. Called by both [`check_silent`] and [`check_interactive`].
+/// Whether to come back to `version` without being asked. After "Later" that
+/// takes a day, however often Pouch is started meanwhile.
+fn may_ask(asked: Option<&Asked>, version: &str, now: u64) -> bool {
+    // Pouch looks once a day, so a full day would often make it two.
+    const PAUSE: u64 = 20 * 60 * 60;
+    asked.is_none_or(|asked| {
+        let since = now.checked_sub(asked.at);
+        asked.version != version || since.is_none_or(|since| since >= PAUSE)
+    })
+}
+
+/// Remember that the user has put off `version`.
+fn put_off(version: &str) {
+    info!(target: "hook", "[updater] v{version} is put off");
+    let version = version.to_owned();
+    storage::set(ASKED, &Asked { version, at: now() });
+}
+
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs())
+}
+
+fn open_in_browser(url: &str) {
+    if let Err(e) = open::that_detached(url) {
+        warn!(target: "hook", "[updater] could not open {url}: {e}");
+    }
+}
+
 #[cfg(target_os = "macos")]
-async fn prompt_and_install(app: &AppHandle, update: tauri_plugin_updater::Update) {
-    let version = update.version.clone();
-    let notes = update.body.clone().unwrap_or_default();
-    // Footer is shown on the confirmation dialog so users who hit the
-    // macOS relaunch bug (tauri-apps/tauri#13923, where `app.restart()`
-    // only shuts down) know to reopen Pouch themselves. The `open -n`
-    // fallback below handles the bug for most users, but keeping this
-    // line costs nothing and rescues anyone the fallback misses.
-    let relaunch_hint = "If the app doesn't relaunch automatically, please reopen it manually.";
-    let message = if notes.trim().is_empty() {
-        format!("Pouch v{version} is available.\n\nUpdate now?\n\n{relaunch_hint}")
-    } else {
-        format!("Pouch v{version} is available.\n\n{notes}\n\nUpdate now?\n\n{relaunch_hint}")
-    };
+pub(crate) use macos::check_interactive;
 
-    let title = format!("Update to v{version}");
-    if !dialog::ask(app, &title, &message, "Update", "Later").await {
-        // No skipped-version persistence yet (would need a kv helper on
-        // top of `storage.rs`); for now the user gets prompted again on
-        // the next launch / next interactive check. See the TODO at the
-        // bottom of this module for the storage hook point.
-        info!(target: "hook", "[updater] user deferred v{version}");
-        return;
-    }
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
 
-    info!(target: "hook", "[updater] downloading + installing v{version}");
+    use tauri_plugin_updater::{Error, Update, UpdaterExt};
 
-    if let Err(e) = update
-        .download_and_install(
-            |chunk_len, content_len| match content_len {
-                Some(total) => {
-                    info!(
-                        target: "hook",
-                        "[updater] progress: chunk {chunk_len} of {total} total"
-                    );
-                }
-                None => {
-                    info!(
-                        target: "hook",
-                        "[updater] progress: chunk {chunk_len} (total size unknown)"
-                    );
-                }
-            },
-            || {
-                info!(target: "hook", "[updater] download complete; preparing restart");
-            },
-        )
-        .await
-    {
-        warn!(target: "hook", "[updater] download/install failed: {e}");
-        dialog::tell(app, "Update failed", &e.to_string()).await;
-        return;
-    }
+    use super::*;
+    use crate::downloads;
+    use crate::util::macos_app_bundle;
 
-    // Workaround for tauri-apps/tauri#13923: on macOS, `app.restart()`
-    // shuts the process down but never relaunches the new bundle (since
-    // tauri-plugin-updater v2.5+). Spawn `open -n /Applications/Pouch.app`
-    // explicitly so LaunchServices brings up the freshly-installed bundle,
-    // then exit this (old) process. `current_exe()` resolves to
-    // `.../Pouch.app/Contents/MacOS/pouch`, so we walk three parents up to
-    // get the .app bundle root.
-    info!(target: "hook", "[updater] relaunching to complete update");
-    let bundle_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent()?.parent()?.parent().map(|p| p.to_path_buf()));
-
-    if let Some(bundle) = bundle_path {
-        info!(
-            target: "hook",
-            "[updater] relaunching via `open -n {}`",
-            bundle.display()
-        );
-        // `open -n` forces a new instance; LaunchServices owns the child
-        // after spawn, so the new Pouch survives this process exiting.
-        match std::process::Command::new("open")
-            .arg("-n")
-            .arg(&bundle)
-            .spawn()
-        {
-            Ok(_) => {
-                // Give LaunchServices a moment to actually start the new
-                // process before we tear down — exiting too quickly can
-                // race the spawn on slow machines.
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                app.exit(0);
+    /// Look for an update because the user has asked for it. That always ends
+    /// with a message.
+    pub(crate) async fn check_interactive(app: AppHandle) {
+        if downloads::is_updating() {
+            let message = "The title bar shows how far it is.";
+            return dialog::tell(&app, "The new version is being downloaded", message).await;
+        }
+        let mut installed = INSTALLED.lock().await;
+        match find(&app).await {
+            Ok(Some(update)) => offer(&app, update, &mut installed).await,
+            Ok(None) => {
+                let message = concat!("v", env!("CARGO_PKG_VERSION"), " is the latest version.");
+                dialog::tell(&app, "Pouch is up to date", message).await;
             }
             Err(e) => {
-                warn!(
-                    target: "hook",
-                    "[updater] `open -n` failed: {e}; falling back to app.restart()"
-                );
-                app.restart();
+                warn!(target: "hook", "[updater] could not look for updates: {e}");
+                let message = "Check your internet connection and try again, \
+                               or have a look at the releases page yourself.";
+                offer_releases_page(&app, "Could not look for updates", message).await;
             }
         }
-    } else {
-        warn!(
-            target: "hook",
-            "[updater] could not resolve .app bundle path; falling back to app.restart()"
+    }
+
+    /// The latest version, if it is newer than this one.
+    pub(super) async fn find(app: &AppHandle) -> Result<Option<Update>, Error> {
+        app.updater_builder()
+            .configure_client(|client| client.connect_timeout(PATIENCE).read_timeout(PATIENCE))
+            .build()?
+            .check()
+            .await
+    }
+
+    /// Offer `update` to the user, and install it if they want it.
+    pub(super) async fn offer(app: &AppHandle, update: Update, installed: &mut Option<String>) {
+        let version = &update.version;
+        if installed.as_ref() == Some(version) {
+            return offer_restart(app, version).await;
+        }
+        let title = format!("Pouch v{version} is available");
+        let current = &update.current_version;
+        if macos_app_bundle().is_none_or(|bundle| is_read_only(&bundle)) {
+            // It was opened from the disk image or, which macOS turns into much
+            // the same, from the folder that the browser has put it into.
+            let message = format!(
+                "You have v{current}, and this copy cannot update itself. \
+                 Download the new version and move it to the Applications folder."
+            );
+            offer_releases_page(app, &title, &message).await;
+            return put_off(version);
+        }
+        let message = format!(
+            "You have v{current}. You can go on while Pouch downloads the new version, \
+             and it asks before it restarts."
         );
-        app.restart();
+        let news = (
+            format!("What is new in v{version}"),
+            format!("https://github.com/leaker/pouch/releases/tag/v{version}"),
+        );
+        let link = Some((news.0.as_str(), news.1.as_str()));
+        if !dialog::ask_with_link(app, &title, &message, link, "Update", "Later").await {
+            return put_off(version);
+        }
+        if let Err(e) = install(app, &update).await {
+            warn!(target: "hook", "[updater] v{version} could not be installed: {e}");
+            let title = format!("Pouch v{version} could not be installed");
+            let reason = match e {
+                Error::Reqwest(_) | Error::Network(_) => {
+                    "The download was interrupted. To try again, choose \
+                     Check for Updates… in the Pouch menu."
+                        .to_owned()
+                }
+                e => format!("{}.", e.to_string().trim_end_matches('.')),
+            };
+            let message =
+                format!("{reason}\n\nYou can also download it yourself from the releases page.");
+            return offer_releases_page(app, &title, &message).await;
+        }
+        info!(target: "hook", "[updater] v{version} is installed");
+        *installed = Some(version.clone());
+        offer_restart(app, version).await;
+    }
+
+    async fn install(app: &AppHandle, update: &Update) -> Result<(), Error> {
+        let progress = downloads::Updating::new(app, &format!("Pouch v{}", update.version));
+        let on_chunk = |size, total| progress.add(size, total);
+        update.download_and_install(on_chunk, || {}).await
+    }
+
+    async fn offer_restart(app: &AppHandle, version: &str) {
+        let title = format!("Pouch v{version} is installed");
+        let message = "Restart Pouch to use it. That closes the pages you have open. \
+                       Otherwise the new version starts the next time you open Pouch.";
+        if !dialog::ask(app, &title, message, "Restart", "Later").await {
+            return put_off(version);
+        }
+        let handle = app.clone();
+        let restarts = app.run_on_main_thread(move || crate::restart(&handle, "Restart"));
+        if let Err(e) = restarts {
+            warn!(target: "hook", "[updater] no restart: {e}");
+        }
+    }
+
+    async fn offer_releases_page(app: &AppHandle, title: &str, message: &str) {
+        if dialog::ask(app, title, message, "Open Releases Page", "Close").await {
+            open_in_browser(RELEASES_URL);
+        }
+    }
+
+    /// Whether `path` is on a volume that cannot be changed.
+    fn is_read_only(path: &Path) -> bool {
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut volume = MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: the path ends with a zero, and there is room for the result,
+        // which is complete if the function returns 0.
+        unsafe {
+            libc::statfs(path.as_ptr(), volume.as_mut_ptr()) == 0
+                && volume.assume_init().f_flags & libc::MNT_RDONLY as u32 != 0
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_read_only_volume_is_recognised() {
+            // The system volume of every supported macOS is sealed.
+            assert!(is_read_only(Path::new("/usr/bin")));
+            assert!(!is_read_only(&std::env::temp_dir()));
+            assert!(!is_read_only(Path::new("/no/such/path")));
+        }
     }
 }
 
-#[cfg(target_os = "macos")]
-fn is_installed_layout() -> bool {
-    if cfg!(debug_assertions) {
-        return false;
+#[cfg(windows)]
+mod windows {
+    use std::error::Error;
+
+    use super::*;
+
+    /// What GitHub has. `latest.json` has no package for Windows, so the plugin
+    /// for macOS would refuse it.
+    const LATEST_JSON_URL: &str =
+        "https://github.com/leaker/pouch/releases/latest/download/latest.json";
+
+    pub(super) struct Update {
+        pub(super) version: semver::Version,
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
+
+    /// The latest version, if it is newer than this one.
+    pub(super) async fn find(_app: &AppHandle) -> Result<Option<Update>, Box<dyn Error + Send>> {
+        async {
+            #[derive(Deserialize)]
+            struct Manifest {
+                version: String,
+            }
+            let manifest: Manifest = reqwest::Client::builder()
+                .connect_timeout(PATIENCE)
+                .read_timeout(PATIENCE)
+                .user_agent(concat!("pouch-updater/", env!("CARGO_PKG_VERSION")))
+                .build()?
+                .get(LATEST_JSON_URL)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let version = semver::Version::parse(&manifest.version)?;
+            let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+            Ok::<_, Box<dyn Error + Send + Sync>>((version > current).then_some(Update { version }))
+        }
+        .await
+        .map_err(|e| e as Box<dyn Error + Send>)
+    }
+
+    /// Say that there is `update` and how to get it.
+    pub(super) async fn offer(app: &AppHandle, update: Update, _: &mut Option<String>) {
+        const COMMAND: &str = "scoop update pouch";
+        let version = update.version.to_string();
+        let title = format!("Pouch v{version} is available");
+        let program = std::env::current_exe().unwrap_or_default();
+        let current = env!("CARGO_PKG_VERSION");
+        if is_from_scoop(&program) {
+            let message = format!(
+                "You have v{current}. To update, close Pouch and run this in PowerShell:\n\n{COMMAND}"
+            );
+            if dialog::ask(app, &title, &message, "Copy command", "Later").await {
+                let copied =
+                    arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(COMMAND));
+                if let Err(e) = copied {
+                    warn!(target: "hook", "[updater] nothing copied: {e}");
+                }
+            }
+        } else {
+            let message = format!(
+                "You have v{current}. To update, download the new version, close Pouch and \
+                 replace this file:\n\n{}",
+                program.display()
+            );
+            if dialog::ask(app, &title, &message, "Open releases page", "Later").await {
+                open_in_browser(RELEASES_URL);
+            }
+        }
+        put_off(&version);
+    }
+}
+
+/// Whether Scoop has installed `program`: it is in `apps\pouch\<version>` then,
+/// next to the folder `shims`. The user may have chosen any name for the folder
+/// around these.
+#[cfg(any(windows, test))]
+fn is_from_scoop(program: &std::path::Path) -> bool {
+    let mut folders = program.ancestors().skip(2);
+    let mut is = |name| {
+        let folder = folders.next().and_then(std::path::Path::file_name);
+        folder.is_some_and(|folder| folder.eq_ignore_ascii_case(name))
     };
-    // Both /Applications/Pouch.app/Contents/MacOS/pouch and
-    // ~/Applications/Pouch.app/Contents/MacOS/pouch match.
-    exe.to_string_lossy().contains("/Pouch.app/Contents/MacOS/")
+    is("pouch")
+        && is("apps")
+        && folders
+            .next()
+            .is_some_and(|root| root.join("shims").is_dir())
 }
 
-#[cfg(target_os = "windows")]
-fn is_installed_layout() -> bool {
-    // Windows uses the "soft notice" path (no auto-download), so every
-    // non-dev build qualifies — both `scoop install pouch` and the
-    // portable .exe / .zip extraction go through the same code path,
-    // they just see a differently-worded dialog (see
-    // `prompt_windows_update`). Dev builds (`cargo dev` / debug
-    // assertions on) still skip so the check doesn't run while you're
-    // iterating locally.
-    !cfg!(debug_assertions)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn is_installed_layout() -> bool {
-    false
-}
+    #[test]
+    fn an_update_that_was_put_off_comes_back_after_a_day() {
+        const HOUR: u64 = 60 * 60;
+        let asked = Asked {
+            version: "2.2.0".into(),
+            at: 1000 * HOUR,
+        };
+        let may_ask = |version, now| may_ask(Some(&asked), version, now);
+        assert!(!may_ask("2.2.0", 1000 * HOUR));
+        assert!(!may_ask("2.2.0", 1019 * HOUR));
+        assert!(may_ask("2.2.0", 1024 * HOUR - 60));
+        assert!(may_ask("2.2.1", 1001 * HOUR));
+        // The clock was wrong when the user was asked.
+        assert!(may_ask("2.2.0", 999 * HOUR));
+        assert!(super::may_ask(None, "2.2.0", 0));
+    }
 
-// TODO(skipped_version): persist "user said Later on vX" so we don't
-// re-prompt every launch / every 24h tick. Needs a generic kv helper on
-// top of `storage.rs` (today storage only exposes window_state +
-// recent_urls). Until that lands, the silent path will re-prompt on
-// every 24h tick when a new version is available — the interactive
-// menu entry is always available as the user's explicit escape hatch.
+    #[test]
+    fn scoop_is_recognised_in_any_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("my apps");
+        let program = |app: &str| root.join("apps").join(app).join("current/pouch.exe");
+        assert!(!is_from_scoop(&program("pouch")));
+        std::fs::create_dir_all(root.join("shims")).unwrap();
+        assert!(is_from_scoop(&program("pouch")));
+        assert!(is_from_scoop(&program("Pouch")));
+        assert!(!is_from_scoop(&program("other")));
+        assert!(!is_from_scoop(&root.join("pouch.exe")));
+        assert!(!is_from_scoop(std::path::Path::new("pouch.exe")));
+    }
+}

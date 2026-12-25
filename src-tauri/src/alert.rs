@@ -4,8 +4,14 @@ use std::cell::Cell;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSImage, NSModalResponse, NSWindow};
-use objc2_foundation::{ns_string, MainThreadMarker, NSString};
+use objc2::MainThreadOnly;
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSFont, NSFontAttributeName, NSImage, NSLinkAttributeName,
+    NSModalResponse, NSTextField, NSWindow,
+};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSMutableAttributedString, NSRange, NSString, NSURL,
+};
 
 /// A message box. Return presses the first of `buttons`, and Escape the last
 /// one if there are several.
@@ -37,6 +43,26 @@ pub(crate) fn set_symbol(alert: &NSAlert, name: &str) {
         // SAFETY: a plain setter.
         unsafe { alert.setIcon(Some(&symbol)) };
     }
+}
+
+/// Put a link below the message. It opens in the user's browser.
+pub(crate) fn add_link(alert: &NSAlert, text: &str, url: &str) {
+    let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+        return;
+    };
+    let text = NSMutableAttributedString::from_nsstring(&NSString::from_str(text));
+    let whole = NSRange::new(0, text.length());
+    let font = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
+    // SAFETY: these are the types that the two attributes have.
+    unsafe {
+        text.addAttribute_value_range(NSLinkAttributeName, &url, whole);
+        text.addAttribute_value_range(NSFontAttributeName, &font, whole);
+    }
+    let link = NSTextField::labelWithAttributedString(&text, alert.mtm());
+    // A label only follows its links if it is both.
+    link.setSelectable(true);
+    link.setAllowsEditingTextAttributes(true);
+    alert.setAccessoryView(Some(&link));
 }
 
 /// Show the message box in the middle of the screen and wait for its answer:

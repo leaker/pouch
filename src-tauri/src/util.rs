@@ -70,6 +70,19 @@ pub fn macos_app_support_dir() -> Option<PathBuf> {
     )
 }
 
+/// macOS only: the app that Pouch runs from. A development build is none.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_app_bundle() -> Option<PathBuf> {
+    bundle_of(&std::env::current_exe().ok()?)
+}
+
+/// `Pouch.app` for `Pouch.app/Contents/MacOS/pouch`.
+#[cfg(target_os = "macos")]
+fn bundle_of(program: &Path) -> Option<PathBuf> {
+    let bundle = program.ancestors().nth(3)?;
+    (bundle.extension()? == "app").then(|| bundle.to_owned())
+}
+
 /// Windows only: per-user data root at `%APPDATA%\Pouch\`.
 ///
 /// Matches the canonical Roaming AppData layout (KNOWNFOLDERID
@@ -381,6 +394,15 @@ mod tests {
         ] {
             assert_eq!(user_data_dir(kind), user_data_path(kind));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_an_app_has_a_bundle() {
+        let app = Path::new("/Applications/Pouch 2.app");
+        let program = app.join("Contents/MacOS/pouch");
+        assert_eq!(bundle_of(&program).as_deref(), Some(app));
+        assert_eq!(bundle_of(Path::new("/repo/target/release/pouch")), None);
     }
 
     #[cfg(target_os = "macos")]

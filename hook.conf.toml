@@ -112,47 +112,18 @@ ignore_urls = [
 service_workers = false
 
 # -----------------------------------------------------------------------------
-# [updater]: controls Pouch's built-in auto-update check.
+# [updater]: whether Pouch looks for new versions of itself.
 # -----------------------------------------------------------------------------
-# Pouch can check GitHub Releases for a newer build and prompt you. The
-# follow-up depends on platform and install style:
+# With auto_check = true, Pouch asks GitHub about five seconds after launch and
+# then once a day. You only hear about it if there is a new version:
 #
-#   - macOS .app installed under /Applications/ (or ~/Applications/) →
-#     Pouch downloads the signed update payload and restarts to apply it.
-#     The Pouch menu also has a "Check for Updates…" entry for manual
-#     on-demand checks.
-#   - Windows Scoop install (pouch.exe under <scoop root>\apps\pouch\) →
-#     dialog offers a "Copy command" button that copies
-#     `scoop update pouch` to the clipboard; Pouch never downloads or
-#     installs the new build itself.
-#   - Windows portable .exe / .zip → dialog offers an "Open release
-#     page" button that opens the GitHub releases page in your default
-#     browser; you replace the binary manually.
-#   - cargo dev builds, and macOS .app outside an Applications directory →
-#     silent check bails; on macOS, "Check for Updates…" shows a
-#     release-page notice instead.
+#   - On macOS, Pouch can download and install it, and asks before it restarts.
+#   - On Windows, Pouch says how to get it, with Scoop or from
+#     https://github.com/leaker/pouch/releases/latest.
 #
-# Windows runs entirely in the background — there is no in-window menu
-# bar (it would sit inside the title bar and clutter the UI), so there
-# is no manual "Check for Updates…" entry on Windows. The silent
-# startup + 24h background check is the only update path on Windows.
+# With auto_check = false, "Check for Updates..." in the Pouch menu still works.
+# Windows has no such menu, so there you have to look at that page yourself.
 #
-# The signing public key and update endpoint are baked into the build
-# (see tauri.conf.json -> plugins.updater); on Windows the same
-# `latest.json` is fetched directly to read the `version` field for the
-# notice. The only user-facing knob is the auto_check flag below.
 # Keep this section at the end: every line below [updater] belongs to it.
 [updater]
-# When true, Pouch quietly checks for a new release about 5 seconds
-# after startup and again every 24 hours while the app is running; you
-# only see a prompt if a newer version is available. Setting to false
-# disables BOTH the post-startup check and the 24h re-check on every
-# supported platform.
-#
-# On macOS the "Check for Updates…" menu item still works manually
-# when auto_check is false. On Windows there is no menu, so setting
-# auto_check = false means Pouch performs NO update checks at all —
-# you'll need to visit https://github.com/leaker/pouch/releases/latest
-# yourself to grab a newer build.
 auto_check = true
-

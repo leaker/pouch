@@ -10,13 +10,26 @@ use crate::{alert, window};
 /// Show a message with an "OK" button and wait until it is closed.
 #[cfg(target_os = "macos")]
 pub(crate) async fn tell(app: &AppHandle, title: &str, message: &str) {
-    show(app, title, message, &["OK"]).await;
+    show(app, title, message, None, &["OK"]).await;
 }
 
 /// Ask something with two buttons; true when the first one was pressed.
 #[cfg(target_os = "macos")]
 pub(crate) async fn ask(app: &AppHandle, title: &str, message: &str, yes: &str, no: &str) -> bool {
-    show(app, title, message, &[yes, no]).await
+    ask_with_link(app, title, message, None, yes, no).await
+}
+
+/// [`ask`] with a link below the message: its text and its address.
+#[cfg(target_os = "macos")]
+pub(crate) async fn ask_with_link(
+    app: &AppHandle,
+    title: &str,
+    message: &str,
+    link: Option<(&str, &str)>,
+    yes: &str,
+    no: &str,
+) -> bool {
+    show(app, title, message, link, &[yes, no]).await
 }
 
 /// Ask something with two buttons; true when the first one was pressed.
@@ -35,16 +48,26 @@ pub(crate) async fn ask(_app: &AppHandle, title: &str, message: &str, yes: &str,
 /// Show a message on the window in front, or by itself if there is none; true
 /// when the first button was pressed.
 #[cfg(target_os = "macos")]
-async fn show(app: &AppHandle, title: &str, message: &str, buttons: &[&str]) -> bool {
+async fn show(
+    app: &AppHandle,
+    title: &str,
+    message: &str,
+    link: Option<(&str, &str)>,
+    buttons: &[&str],
+) -> bool {
     let (sender, answer) = tokio::sync::oneshot::channel();
     let title = title.to_owned();
     let message = message.to_owned();
+    let link = link.map(|(text, url)| (text.to_owned(), url.to_owned()));
     let buttons: Vec<String> = buttons.iter().map(ToString::to_string).collect();
     let handle = app.clone();
     let shown = app.run_on_main_thread(move || {
         let mtm = MainThreadMarker::new().expect("Tauri runs this on the main thread");
         let buttons: Vec<&str> = buttons.iter().map(String::as_str).collect();
         let alert = alert::new(mtm, &title, &message, &buttons);
+        if let Some((text, url)) = link {
+            alert::add_link(&alert, &text, &url);
+        }
         let answer = move |yes| {
             let _ = sender.send(yes);
         };

@@ -16,7 +16,7 @@ pub mod cache_store;
 #[cfg(target_os = "macos")]
 mod challenge;
 mod config;
-pub mod dialog;
+mod dialog;
 #[cfg(target_os = "macos")]
 mod downloads;
 #[cfg(target_os = "macos")]
@@ -39,7 +39,7 @@ mod sign_in;
 pub mod storage;
 #[cfg(target_os = "macos")]
 mod titlebar;
-pub mod updater;
+mod updater;
 pub mod util;
 #[cfg(target_os = "macos")]
 mod webkit;
@@ -58,47 +58,19 @@ use tracing_subscriber::{fmt::time::LocalTime, EnvFilter};
 const DEFAULT_APP_LOG_FILTER: &str = "hook=info,pouch_lib=info,pouch=info";
 const APP_LOG_TARGETS: &[&str] = &["hook", "pouch_lib", "pouch"];
 
-/// Menu item id for the "Open DevTools" entry. Matched in `on_menu_event` to
-/// dispatch into [`tauri::WebviewWindow::open_devtools`]. macOS-only because
-/// Pouch no longer registers a window menu on Windows (it sat inside the
-/// title bar and cluttered the UI); Windows users still get DevTools via
-/// WebView2's built-in Ctrl+Shift+I shortcut, which is active whenever
-/// `.devtools(true)` is set on the `WebviewWindowBuilder`.
-#[cfg(target_os = "macos")]
-const MENU_ID_OPEN_DEVTOOLS: &str = "pouch.open_devtools";
-
-/// Menu item id for the macOS "Check for Updates…" entry, placed in the
-/// App submenu right after About (matches Apple HIG). On click, dispatches
-/// into [`updater::check_interactive`] which always shows a dialog
-/// regardless of result, running the full `tauri-plugin-updater`
-/// download-and-install dance for `.app` installs (non-installed layouts
-/// fall through to a release-page notice). macOS-only: Windows runs the
-/// silent startup + 24h background check (see `updater::check_silent`)
-/// and has no manual entry point — the absence of a window menu on
-/// Windows is intentional, see the `setup` builder comments below.
+// The entries of the menu bar that Pouch handles itself. Windows has no menu:
+// Tauri would put it into the window, above the page. There, WebView2 opens the
+// DevTools with F12, and an update announces itself.
 #[cfg(target_os = "macos")]
 const MENU_ID_CHECK_FOR_UPDATES: &str = "pouch.check_for_updates";
-
-/// Menu item id for the macOS-only "File → New Window" entry (Cmd+N); see
-/// [`prompt::new_window`]. Windows has no menu to put it in.
 #[cfg(target_os = "macos")]
 const MENU_ID_NEW_WINDOW: &str = "pouch.new_window";
-
-/// Menu item id for the macOS-only "Reveal Pouch Folder in Finder" entry
-/// (Cmd+Shift+O). The title is also a paired `NSButton` accessory in the
-/// titlebar — both routes call [`util::reveal_pouch_folder`].
 #[cfg(target_os = "macos")]
-const MENU_ID_REVEAL_FOLDER: &str = "pouch.reveal_folder";
-
-/// Menu item id for the macOS-only "Reload from Config" entry (Cmd+R).
-/// Paired with the `arrow.clockwise` titlebar button — both call
-/// [`reload_from_config`], which restarts the application via
-/// [`AppHandle::restart`] so changes to `hook.conf.toml` and `inject/*.js`
-/// take effect on the fresh launch. macOS-only because the paired titlebar
-/// button is macOS-only; on Windows there's no analogous accessory and the
-/// keep-it-uniform argument from the reveal entry applies here too.
+const MENU_ID_OPEN_DEVTOOLS: &str = "pouch.open_devtools";
 #[cfg(target_os = "macos")]
 const MENU_ID_RELOAD: &str = "pouch.reload";
+#[cfg(target_os = "macos")]
+const MENU_ID_REVEAL_FOLDER: &str = "pouch.reveal_folder";
 
 pub fn run() {
     init_tracing();
@@ -106,39 +78,10 @@ pub fn run() {
 
     let builder = tauri::Builder::default();
 
-    // macOS-only: the updater plugin, registered before the menu / setup hooks
-    // so `app.updater()` is available by the time the silent check task
-    // (spawned in `setup`) wakes up. Configured via
-    // `tauri.conf.json -> plugins.updater` and gated by the
-    // `hook.conf.toml -> [updater]` section read inside
-    // `updater::check_silent`.
+    // `updater.rs` uses it; its settings are in `tauri.conf.json`.
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
-    // macOS-only: register the standard <App>/File/Edit/View/Window menu
-    // bar. macOS users expect a native system menu bar (it lives at the
-    // top of the screen, not inside the window), so registering it costs
-    // nothing UI-wise and gives us the App submenu / Cmd+Q / Cmd+H /
-    // Cmd+W / copy-paste / window-list-in-Window-menu chrome that Apple
-    // HIG users rely on. The slot also hosts "Check for Updates…" (right
-    // after About per HIG), "Reveal Pouch Folder", "Reload from Config",
-    // "New Window", and the F12 / DevTools toggle.
-    //
-    // Windows deliberately gets NO `.menu(...)` registration: Tauri puts
-    // the window menu *inside* the title bar on Windows, which clutters
-    // the otherwise-clean Pouch UI and conflicts with the upstream
-    // page's chrome. Side effect: the "Check for Updates…" manual entry
-    // is unreachable on Windows — the silent startup + 24h background
-    // check in `setup` is the only update path, and it prompts
-    // automatically when a newer release is published (see
-    // `updater::check_silent_windows` / `prompt_windows_update`).
-    // DevTools on Windows remain reachable via WebView2's built-in
-    // Ctrl+Shift+I shortcut, active because every `WebviewWindowBuilder`
-    // sets `.devtools(true)`.
-    //
-    // `Builder::menu` and `Builder::on_menu_event` both return `Self`
-    // (Tauri v2 builder pattern), so cfg-gating the chain keeps the
-    // builder type identical on both platforms.
     #[cfg(target_os = "macos")]
     let builder = builder
         .menu(|handle| {
@@ -146,12 +89,6 @@ pub fn run() {
                 .accelerator("F12")
                 .build(handle)?;
 
-            // "Check for Updates…" — placed in the App submenu right
-            // after About per Apple HIG. Dispatches to
-            // `updater::check_interactive`, which handles dev / portable
-            // / installed-.app layouts (the latter runs the full
-            // tauri-plugin-updater download-and-install flow; the others
-            // surface a release-page notice instead of failing).
             let check_for_updates =
                 MenuItemBuilder::with_id(MENU_ID_CHECK_FOR_UPDATES, "Check for Updates\u{2026}")
                     .build(handle)?;
@@ -274,24 +211,14 @@ pub fn run() {
                     );
                 }
             }
-            // Reload menu / titlebar button: restart the application so
-            // changes to hook.conf.toml and inject/*.js take effect on
-            // the fresh launch — see `reload_from_config` doc / README §2.5.
             if event.id() == MENU_ID_RELOAD {
                 reload_from_config(app);
             }
             if event.id() == MENU_ID_NEW_WINDOW {
                 prompt::new_window(app);
             }
-            // "Check for Updates…" — macOS-only; Windows has no manual
-            // entry (the silent startup + 24h background check is the
-            // only update path on Windows). Runs on the tauri async
-            // runtime because it talks to the network and waits for answers.
             if event.id() == MENU_ID_CHECK_FOR_UPDATES {
-                let app_handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    updater::check_interactive(app_handle).await;
-                });
+                tauri::async_runtime::spawn(updater::check_interactive(app.clone()));
             }
         });
 
@@ -450,29 +377,30 @@ async fn ask_to_open_folder(app: &AppHandle, title: &str, message: &str) {
     }
 }
 
-/// Reload by restarting the application. `hook.conf.toml` and
-/// `inject/*.js` are re-read on the fresh launch, so any user edits take
-/// effect predictably without ad-hoc in-process state-swapping. Visually
-/// presents as a brief flicker, comparable to a webview rebuild but with
-/// far simpler semantics — see README §2.5.
-///
-/// [`AppHandle::restart`] is documented as `-> !` (never returns; the
-/// process is replaced), so no result handling is required at the call
-/// site.
-///
-/// macOS-only because both call sites (the View → Reload menu entry and
-/// the titlebar accessory's reload button) are macOS-only; Windows
-/// doesn't ship a window menu or titlebar accessory.
+/// Read `hook.conf.toml` and `inject/` again, by starting Pouch anew.
 #[cfg(target_os = "macos")]
-pub fn reload_from_config(app: &AppHandle) {
-    if !downloads::may_stop("Reload") {
+pub(crate) fn reload_from_config(app: &AppHandle) {
+    restart(app, "Reload");
+}
+
+/// End Pouch and start what is in its place now, unless the user wants to keep
+/// the downloads that this would cut off. `action` is the button for it.
+#[cfg(target_os = "macos")]
+pub(crate) fn restart(app: &AppHandle, action: &str) {
+    if !downloads::may_stop(action) {
         return;
     }
-    tracing::info!(
-        target: "hook",
-        "[reload] restarting application to apply new config"
-    );
+    tracing::info!(target: "hook", "[restart] {action}");
     before_exit(app);
+    // `AppHandle::restart` does the same, but has the app open behind the
+    // others (`open -g`). It is for development builds, which are no app.
+    if let Some(bundle) = util::macos_app_bundle() {
+        let mut open = std::process::Command::new("/usr/bin/open");
+        match open.arg("-n").arg(bundle).status() {
+            Ok(status) if status.success() => std::process::exit(0),
+            other => tracing::warn!(target: "hook", "[restart] open: {other:?}"),
+        }
+    }
     app.restart();
 }
 

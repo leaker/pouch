@@ -8,6 +8,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use block2::{Block, RcBlock};
@@ -115,6 +116,51 @@ pub(crate) fn discard() {
             download.discard();
         }
     });
+}
+
+/// The download of a new version of Pouch, for as long as this exists. The
+/// titlebars show it like the others.
+pub(crate) struct Updating;
+
+/// How far [`Updating`] is.
+static UPDATE: Mutex<Option<Progress>> = Mutex::new(None);
+
+impl Updating {
+    pub(crate) fn new(app: &AppHandle, name: &str) -> Self {
+        *lock_update() = Some(Progress {
+            name: name.to_owned(),
+            done: 0,
+            total: 0,
+        });
+        // From now on, a timer looks after it.
+        let _ = app.run_on_main_thread(|| {
+            with(Downloads::refresh);
+        });
+        Self
+    }
+
+    /// `size` more bytes of `total` have arrived.
+    pub(crate) fn add(&self, size: usize, total: Option<u64>) {
+        if let Some(progress) = &mut *lock_update() {
+            progress.done += size as i64;
+            progress.total = total.and_then(|total| total.try_into().ok()).unwrap_or(0);
+        }
+    }
+}
+
+impl Drop for Updating {
+    fn drop(&mut self) {
+        *lock_update() = None;
+    }
+}
+
+/// Whether a new version of Pouch is being downloaded.
+pub(crate) fn is_updating() -> bool {
+    lock_update().is_some()
+}
+
+fn lock_update() -> MutexGuard<'static, Option<Progress>> {
+    UPDATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn with<T>(function: impl FnOnce(&Downloads) -> T) -> Option<T> {
@@ -361,6 +407,7 @@ impl Downloads {
                     total: download.progress.totalUnitCount(),
                 })
             })
+            .chain(lock_update().clone())
             .collect();
         let mut arrived = ivars.arrived.borrow_mut();
         if arrived
@@ -420,6 +467,7 @@ impl Downloads {
     }
 }
 
+#[derive(Clone)]
 struct Progress {
     name: String,
     /// In bytes, like `total`.
