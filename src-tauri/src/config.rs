@@ -92,6 +92,18 @@ pub(crate) fn load() -> Config {
     config
 }
 
+/// What some text editors make of quotes.
+const CURLY_QUOTES: [char; 5] = ['\u{201c}', '\u{201d}', '\u{201e}', '\u{2018}', '\u{2019}'];
+
+fn is_unclosed_text(error: &toml::de::Error) -> bool {
+    let kinds = [
+        "basic string, expected `\"`",
+        "literal string, expected `'`",
+    ];
+    let kind = error.message().strip_prefix("invalid ");
+    kind.is_some_and(|kind| kinds.contains(&kind))
+}
+
 impl Config {
     fn unusable(reason: String) -> Self {
         Self {
@@ -110,14 +122,19 @@ impl Config {
             problems: Vec::new(),
         };
         if let Some(first) = errors.iter().min_by_key(|error| place(error)) {
-            let place = place(first);
-            let backslash = text.get(..place).is_some_and(|text| text.ends_with('\\'));
-            let problem = if backslash {
+            let start = place(first);
+            let (before, after) = text.split_at_checked(start).unwrap_or((text, ""));
+            let mut there = errors.iter().filter(|error| place(error) == start);
+            let problem = if before.ends_with('\\') {
                 "In double quotes, write \\\\ for a backslash. Single quotes take it as it is."
+            } else if after.starts_with(CURLY_QUOTES) {
+                "Write straight quotes, \"like these\"."
+            } else if there.any(is_unclosed_text) {
+                "A closing quote is missing."
             } else {
                 first.message()
             };
-            reader.problems.push((place, format!(": {problem}")));
+            reader.problems.push((start, format!(": {problem}")));
         }
 
         for (name, value) in settings.get_ref().iter() {
@@ -518,10 +535,22 @@ mod tests {
             problem(&file("service_workers = yes")),
             "Line 2: string values must be quoted, expected literal string"
         );
-        assert_eq!(
-            problem(&file("window_dimensions = \"default")),
-            "Line 2: invalid basic string, expected `\"`"
-        );
+        for unclosed in ["\"default", "'default"] {
+            assert_eq!(
+                problem(&file(&format!("window_dimensions = {unclosed}"))),
+                "Line 2: A closing quote is missing."
+            );
+        }
+        for quoted in [
+            "\u{201c}default\u{201d}",
+            "\u{2018}default\u{2019}",
+            "\u{201d}default\u{201d}",
+        ] {
+            assert_eq!(
+                problem(&file(&format!("window_dimensions = {quoted}"))),
+                "Line 2: Write straight quotes, \"like these\"."
+            );
+        }
         assert_eq!(
             problem(&file("startup_urls = [\"b.example\"]")),
             "Line 2: duplicate key"
@@ -547,7 +576,15 @@ mod tests {
             ),
             (
                 "startup_urls = [\"a.example\", \"b.example]\n",
-                "Line 1: invalid basic string, expected `\"`",
+                "Line 1: A closing quote is missing.",
+            ),
+            (
+                "startup_urls = [\"a.example\", \"b.example\u{201d}]\n",
+                "Line 1: A closing quote is missing.",
+            ),
+            (
+                "startup_urls = ['a.example', 'b.example]\n",
+                "Line 1: A closing quote is missing.",
             ),
         ] {
             let config = Config::read(&format!("{list}{more}"));
