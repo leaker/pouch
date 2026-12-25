@@ -1,45 +1,20 @@
-//! Small cross-cutting utilities.
-//!
-//! Contents:
-//!
-//! - [`pretty_path`] — a *lexical* path normaliser used by every log call
-//!   site that prints a filesystem path. Logs would otherwise show paths
-//!   like `/Users/.../pouch/src-tauri/../inject/global.js`, which the user
-//!   has to mentally collapse to `/Users/.../pouch/inject/global.js` when
-//!   scanning startup output.
-//!
-//! - [`user_data_dir`] / [`UserDataKind`] — three-tier path resolver for the
-//!   user-visible `hook.conf.toml`, `inject/`, and `overrides/` data.
-//!   The resolution rules are documented on each function.
-//!
-//! Why "lexical" and not [`std::fs::canonicalize`]:
-//! - We log paths *before* I/O — sometimes for files that don't exist (e.g.
-//!   non-resolved `hook.conf.toml` candidates).
-//! - We don't want symlinks resolved: the user-visible `inject/` directory
-//!   stays exactly as the user named it on disk.
-//! - Lexical normalisation never touches the filesystem and never fails.
+//! Where the files of the user are, and how to print a path.
 
 use std::path::{Component, Path, PathBuf};
 
-/// Identifies which user-data slot a path resolver call is for. Used by
-/// [`user_data_dir`] / [`user_data_path`] only to log "for which slot" when
-/// helpful — the resolution rules do **not** branch on the variant.
+/// The files and folders that belong to the user.
 #[derive(Debug, Clone, Copy)]
-pub enum UserDataKind {
-    /// `inject/` directory containing `*.js` rules.
+pub(crate) enum UserDataKind {
+    /// The user's scripts.
     Inject,
-    /// `overrides/` directory used as the cache root.
+    /// The files that Pouch saves and the user edits.
     Overrides,
-    /// `hook.conf.toml` (a file, not a directory — see
-    /// [`user_data_path`]).
+    /// The config file.
     Config,
 }
 
 impl UserDataKind {
-    /// Filesystem name relative to the parent dev/prod root. Returns
-    /// `"hook.conf.toml"` for [`UserDataKind::Config`] and the
-    /// directory name for the other two variants.
-    pub fn name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             UserDataKind::Inject => "inject",
             UserDataKind::Overrides => "overrides",
@@ -48,26 +23,11 @@ impl UserDataKind {
     }
 }
 
-/// macOS only: the per-app user-data root.
-///
-/// Returns `~/Library/Application Support/Pouch` (the canonical macOS
-/// per-user data directory for a non-sandboxed app), built by joining
-/// `$HOME` + `Library` + `Application Support` + `Pouch`. The two-segment
-/// `Library/Application Support` join (rather than a single string) keeps
-/// the directory name's literal space character intact and uses the OS's
-/// path separator everywhere.
-///
-/// Returns `None` if `$HOME` is missing — pouch then falls through to the
-/// portable `<exe parent>` layout, just like Windows.
+/// `~/Library/Application Support/Pouch`.
 #[cfg(target_os = "macos")]
-pub fn macos_app_support_dir() -> Option<PathBuf> {
+pub(crate) fn macos_app_support_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("Pouch"),
-    )
+    Some(PathBuf::from(home).join("Library/Application Support/Pouch"))
 }
 
 /// macOS only: the app that Pouch runs from. A development build is none.
@@ -83,46 +43,24 @@ fn bundle_of(program: &Path) -> Option<PathBuf> {
     (bundle.extension()? == "app").then(|| bundle.to_owned())
 }
 
-/// Windows only: per-user data root at `%APPDATA%\Pouch\`.
-///
-/// Matches the canonical Roaming AppData layout (KNOWNFOLDERID
-/// `FOLDERID_RoamingAppData`) — the equivalent of macOS's
-/// `~/Library/Application Support/Pouch/`. v2.1.0 promoted Windows from a
-/// "portable" exe-sibling layout to this location so user data survives
-/// scoop / MSI upgrades and lives outside `Program Files` (where the
-/// installer's working tree is wiped on uninstall).
-///
-/// Returns `None` only if `%APPDATA%` is unset — extremely rare on real
-/// Windows sessions but possible in stripped-down CI / SYSTEM contexts;
-/// the [`user_data_path`] chain falls through to the legacy portable
-/// layout when that happens.
-///
-/// Uses `std::env::var_os` rather than the `dirs` crate so we don't pull
-/// in another dependency for what is effectively a single env-var read.
+/// `%APPDATA%\Pouch`. An update by Scoop replaces the folder of the program, but
+/// not this one.
 #[cfg(target_os = "windows")]
-pub fn windows_appdata_dir() -> Option<PathBuf> {
+pub(crate) fn windows_appdata_dir() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(appdata).join("Pouch"))
 }
 
-/// Windows only: the legacy v2.0.x portable root (the directory holding
-/// `pouch.exe`).
-///
-/// Pre-v2.1.0 release builds stored `hook.conf.toml`, `inject/`, and
-/// `overrides/` next to the binary. This helper is kept exclusively for
-/// the one-shot AppData migration ([`crate::migrate`]) and for the
-/// portable fallback inside [`user_data_path`] when `%APPDATA%` is
-/// unset; **new code should not use it**.
+/// The folder of `pouch.exe`, where version 2.0 kept the files of the user.
 #[cfg(target_os = "windows")]
-pub fn windows_legacy_portable_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(PathBuf::from))
+pub(crate) fn windows_legacy_portable_dir() -> Option<PathBuf> {
+    let program = std::env::current_exe().ok()?;
+    program.parent().map(PathBuf::from)
 }
 
 /// Open the folder with `hook.conf.toml`, `inject/` and `overrides/` in Finder
 /// or Explorer, for the user to edit them.
-pub fn reveal_pouch_folder() -> std::io::Result<()> {
+pub(crate) fn reveal_pouch_folder() -> std::io::Result<()> {
     let config = user_data_path(UserDataKind::Config);
     let folder = config
         .as_deref()
@@ -132,80 +70,27 @@ pub fn reveal_pouch_folder() -> std::io::Result<()> {
     open::that_detached(folder)
 }
 
-/// Resolve the runtime path for a user-data slot.
+/// Where `kind` belongs, whether it is there or not.
 ///
-/// Resolution chain (first hit wins, the same shape used by config / inject /
-/// cache_store before this helper landed):
-///
-/// 1. **Dev mode** (`debug_assertions`): `<CARGO_MANIFEST_DIR>/../<name>` —
-///    i.e. the in-repo directory next to `src-tauri/`. Always returned;
-///    the file/directory may or may not exist on disk yet. **Unchanged on
-///    Windows** so `bun run dev` does not scribble into `%APPDATA%`.
-/// 2. **macOS prod** (`cfg(target_os = "macos")`, `not(debug_assertions)`):
-///    `~/Library/Application Support/Pouch/<name>`. Falls through to step 4
-///    if `$HOME` is unset (very unusual — but pouch should still boot).
-/// 3. **Windows prod** (`cfg(target_os = "windows")`, `not(debug_assertions)`):
-///    `%APPDATA%\Pouch\<name>` (Roaming AppData). v2.1.0 promoted this
-///    from the v2.0.x portable layout — see `migrate::migrate_legacy_windows_data`
-///    for the one-shot move. Falls through to step 4 if `%APPDATA%` is
-///    unset (stripped-down CI / SYSTEM context).
-/// 4. **Portable fallback** (both platforms, last resort):
-///    `<current_exe parent>/<name>`. If `current_exe()` itself fails we
-///    return `None` and the caller treats it as "not found".
-///
-/// The returned path is **lexically only** — it is not guaranteed to exist.
-/// Callers that care use `Path::is_dir()` / `Path::exists()` themselves.
-///
-/// `kind` selects the leaf name (`"inject"`, `"overrides"`, or
-/// `"hook.conf.toml"`); the resolution rules are otherwise identical
-/// across all three.
-pub fn user_data_path(kind: UserDataKind) -> Option<PathBuf> {
+/// A development build uses the files in the repository, so that it cannot
+/// change those of the installed Pouch. In a session without a home folder,
+/// the folder of the program has to do.
+pub(crate) fn user_data_path(kind: UserDataKind) -> Option<PathBuf> {
     if cfg!(debug_assertions) {
-        // Step 1: dev. CARGO_MANIFEST_DIR is baked at compile time (always
-        // available — every cargo target has a Cargo.toml).
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         return Some(manifest_dir.join("..").join(kind.name()));
     }
-
-    // Release builds. Per-platform canonical user-data root first, then a
-    // shared portable fallback (exe sibling) so pouch still boots if the
-    // OS-level env var (HOME / APPDATA) is unset.
     #[cfg(target_os = "macos")]
-    {
-        if let Some(root) = macos_app_support_dir() {
-            return Some(root.join(kind.name()));
-        }
-    }
-
+    let folder = macos_app_support_dir();
     #[cfg(target_os = "windows")]
-    {
-        if let Some(root) = windows_appdata_dir() {
-            return Some(root.join(kind.name()));
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            return Some(parent.join(kind.name()));
-        }
-    }
-    None
+    let folder = windows_appdata_dir();
+    let folder = folder.or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from))?;
+    Some(folder.join(kind.name()))
 }
 
-/// Resolve a *directory* slot only. Convenience wrapper around
-/// [`user_data_path`] for callers that already know the slot is a dir.
-pub fn user_data_dir(kind: UserDataKind) -> Option<PathBuf> {
-    user_data_path(kind)
-}
-
-/// Make a path log-friendly: absolutise relative paths against the current
-/// working directory (best-effort) and lexically collapse `.` / `..` segments.
-///
-/// Symlinks are left intact (unlike [`std::fs::canonicalize`]) and the path
-/// is *not* required to exist. If `current_dir()` is unavailable (extremely
-/// rare — process has been chrooted away from a deleted cwd, etc.) we fall
-/// through to lexical normalisation of the original input.
-pub fn pretty_path(p: &Path) -> PathBuf {
+/// `p` the way it reads best in the log: absolute, without `.` and `..`. The
+/// file system is not asked, so `p` need not exist, and links keep their names.
+pub(crate) fn pretty_path(p: &Path) -> PathBuf {
     let absolute = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -223,7 +108,7 @@ pub fn pretty_path(p: &Path) -> PathBuf {
 /// the start of a *relative* path is preserved (no anchor to resolve it
 /// against); a `..` against an absolute root is dropped (matching Go's
 /// `path/filepath.Clean`).
-pub(crate) fn lexical_normalize(p: &Path) -> PathBuf {
+fn lexical_normalize(p: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     // Tracks whether the last pushed component is a real path segment we are
     // allowed to pop. Prefix/RootDir/leading `..` are anchors and must NOT
@@ -357,42 +242,16 @@ mod tests {
         assert_eq!(pretty, expected);
     }
 
-    #[test]
-    fn user_data_kind_name_matches_slot() {
-        assert_eq!(UserDataKind::Inject.name(), "inject");
-        assert_eq!(UserDataKind::Overrides.name(), "overrides");
-        assert_eq!(UserDataKind::Config.name(), "hook.conf.toml");
-    }
-
     #[cfg(debug_assertions)]
     #[test]
-    fn user_data_path_dev_points_into_repo_root() {
-        // Dev build: every slot resolves to <CARGO_MANIFEST_DIR>/../<name>.
-        // We don't canonicalize — the path is only required to exist
-        // lexically, so we compare byte-for-byte against what config.rs /
-        // inject.rs / cache_store.rs constructed before the helper landed.
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fn a_development_build_uses_the_files_in_the_repository() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for (kind, name) in [
             (UserDataKind::Inject, "inject"),
             (UserDataKind::Overrides, "overrides"),
             (UserDataKind::Config, "hook.conf.toml"),
         ] {
-            let got = user_data_path(kind).expect("dev path is always Some");
-            assert_eq!(got, manifest_dir.join("..").join(name));
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn user_data_dir_matches_user_data_path() {
-        // user_data_dir is just a convenience alias; the contract is "same
-        // result as user_data_path".
-        for kind in [
-            UserDataKind::Inject,
-            UserDataKind::Overrides,
-            UserDataKind::Config,
-        ] {
-            assert_eq!(user_data_dir(kind), user_data_path(kind));
+            assert_eq!(user_data_path(kind), Some(repository.join(name)));
         }
     }
 

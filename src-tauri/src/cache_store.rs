@@ -356,12 +356,12 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// `overrides/` in the user data folder (see [`crate::util::user_data_dir`]),
+    /// `overrides/` in the user data folder (see [`crate::util::user_data_path`]),
     /// or in the repo root for dev builds.
     pub fn open() -> Self {
         // Falls back to `./overrides` in the extremely unlikely case that the
         // system names no folder for user data.
-        let folder = crate::util::user_data_dir(crate::util::UserDataKind::Overrides)
+        let folder = crate::util::user_data_path(crate::util::UserDataKind::Overrides)
             .unwrap_or_else(|| PathBuf::from("overrides"));
         if let Err(e) = std::fs::create_dir_all(&folder) {
             tracing::warn!(target: "hook", "[cache] cannot create {}: {e}", folder.display());

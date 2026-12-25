@@ -1,5 +1,5 @@
 //! macOS titlebar accessory: three small SF Symbol buttons on the right of
-//! every window's titlebar (main + extras).
+//! every window's titlebar.
 //!
 //! Visual order (left to right):
 //!
@@ -8,9 +8,8 @@
 //!      [`crate::util::reveal_pouch_folder`]. Process-global action — same
 //!      behaviour regardless of which window's button you click.
 //!   2. `arrow.clockwise` — Reload. Pairs with `View → Reload from Config`
-//!      (Cmd+R); both call [`crate::reload_from_config`] which restarts the
-//!      whole process via [`tauri::AppHandle::restart`] — see README §2.5.
-//!      Process-global action — same behaviour regardless of which window's
+//!      (Cmd+R); both call [`crate::reload_from_config`], which starts Pouch
+//!      anew. Process-global action — same behaviour regardless of which window's
 //!      button you click.
 //!   3. `wrench.and.screwdriver` / `wrench.and.screwdriver.fill` — Toggle
 //!      DevTools for **this window**. Pairs with the `View → Open DevTools`
@@ -136,8 +135,7 @@ define_class!(
         }
 
         /// `-reload:` — process-global; ignores the window label ivar.
-        /// Restarts the whole application — see [`crate::reload_from_config`]
-        /// / README §2.5.
+        /// Starts Pouch anew, see [`crate::reload_from_config`].
         #[unsafe(method(reload:))]
         fn reload(&self, _sender: Option<&AnyObject>) {
             APP_HANDLE.with(|cell| {
@@ -219,8 +217,7 @@ thread_local! {
     static DEVTOOLS_BUTTONS: RefCell<HashMap<String, Retained<NSButton>>> = RefCell::new(HashMap::new());
 
     /// Per-window `NSProgressIndicator` (spinning style) references so
-    /// [`set_loading`] can start / stop the spinner from the page-load
-    /// listener. Retained for the same reason the `DEVTOOLS_BUTTONS` entries
+    /// [`set_loading`] can start / stop the spinner. Retained for the same reason the `DEVTOOLS_BUTTONS` entries
     /// are: the parent NSView retains the spinner on `addSubview:`, but we
     /// keep a strong reference for explicit lookup-by-label. Cleaned up by
     /// [`cleanup_window_accessory`] on `WindowEvent::Destroyed`.
@@ -475,8 +472,7 @@ fn add_devtools_button(
 }
 
 /// Build a small spinning `NSProgressIndicator` and stash a `Retained` clone
-/// in `SPINNERS` keyed by `label` so [`set_loading`] can start / stop it from
-/// the page-load listener. The indicator is configured to **auto-hide while
+/// in `SPINNERS` keyed by `label` so [`set_loading`] can start / stop it. The indicator is configured to **auto-hide while
 /// stopped** (`setDisplayedWhenStopped(false)`) so we never have to manage
 /// `setHidden:` ourselves — `startAnimation:` makes it visible, `stopAnimation:`
 /// makes it disappear. Threaded animation keeps the spinner smooth even when
@@ -510,10 +506,8 @@ fn add_loading_spinner(content: &NSView, mtm: MainThreadMarker, label: &str) {
 }
 
 /// Start (`loading = true`) or stop (`loading = false`) the spinning loading
-/// indicator for `label`. Called from the cross-platform page-load listener
-/// in `lib.rs`. Silent no-op when no spinner is registered for `label` (e.g.
-/// the install path was skipped because we're on a non-macOS build, or the
-/// listener fired after `cleanup_window_accessory` ran on `Destroyed`).
+/// indicator for `label`. Silent no-op when no spinner is registered for
+/// `label`, because the window is gone already.
 pub fn set_loading(label: &str, loading: bool) {
     SPINNERS.with(|cell| {
         let map = cell.borrow();
@@ -588,8 +582,7 @@ fn update_devtools_button_image(label: &str, is_open: bool) {
 }
 
 /// Drop the per-window `ButtonHandler` and `NSButton` retains we keep in the
-/// thread-local maps for `label`. Called from `lib.rs`'s
-/// `WindowEvent::Destroyed` listener so closing a window (Cmd+W / red traffic
+/// thread-local maps for `label`. Called on `WindowEvent::Destroyed` so closing a window (Cmd+W / red traffic
 /// light / `WebviewWindow::close`) actually releases our extra retains and
 /// lets Cocoa's autorelease pool reclaim the accessory chain on the same run
 /// loop tick — leaving the `Retained<NSButton>` in the map appears to delay /
@@ -651,8 +644,8 @@ pub fn install_titlebar_accessory(window: &WebviewWindow, loading: bool) -> taur
     // stall the AppKit close path on multi-window builds — observable as a
     // hang where the window decorations don't disappear and subsequent
     // input is dropped. Registering inside `install_titlebar_accessory`
-    // means every accessory-bearing window (main + startup `windows[]` +
-    // Cmd+N) gets the cleanup automatically — no extra call site needed.
+    // means every accessory-bearing window gets the cleanup automatically —
+    // no extra call site needed.
     let cleanup_label = label.clone();
     window.on_window_event(move |event| {
         // Trace EVERY window event (CloseRequested, Focused, Destroyed, ...).

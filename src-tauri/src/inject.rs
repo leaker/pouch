@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
 
-use crate::util::{pretty_path, user_data_dir, UserDataKind};
+use crate::util::{pretty_path, user_data_path, UserDataKind};
 
 /// Runs the code of a file if the document has an address that the file is for.
 const RUNNER: &str = r#"(function (name, everywhere, patterns, run) {
@@ -44,7 +44,7 @@ const RUNNER: &str = r#"(function (name, everywhere, patterns, run) {
 pub(crate) fn load() -> Vec<String> {
     // A folder next to where Pouch was started is the last resort, as it is for
     // the config file.
-    let usual = user_data_dir(UserDataKind::Inject);
+    let usual = user_data_path(UserDataKind::Inject);
     let folder = usual.into_iter().chain([PathBuf::from("inject")]);
     match folder.into_iter().find(|folder| folder.is_dir()) {
         Some(folder) => scan(&folder),

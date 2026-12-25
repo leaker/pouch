@@ -12,7 +12,7 @@ mod address;
 #[cfg(target_os = "macos")]
 mod alert;
 mod bootstrap;
-pub mod cache_store;
+mod cache_store;
 #[cfg(target_os = "macos")]
 mod challenge;
 mod config;
@@ -22,8 +22,10 @@ mod downloads;
 #[cfg(target_os = "macos")]
 mod failed_page;
 mod geometry;
-pub mod hook;
-pub mod inject;
+mod hook;
+mod inject;
+#[cfg(target_os = "macos")]
+mod menu;
 #[cfg(any(windows, test))]
 mod migrate;
 #[cfg(target_os = "macos")]
@@ -36,19 +38,15 @@ mod prompt;
 mod recent;
 #[cfg(target_os = "macos")]
 mod sign_in;
-pub mod storage;
+mod storage;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod updater;
-pub mod util;
+mod util;
 #[cfg(target_os = "macos")]
 mod webkit;
 mod window;
 
-#[cfg(target_os = "macos")]
-use tauri::menu::{
-    AboutMetadata, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
-};
 use tauri::{AppHandle, Manager};
 
 use std::time::Duration;
@@ -57,20 +55,6 @@ use tracing_subscriber::{fmt::time::LocalTime, EnvFilter};
 
 const DEFAULT_APP_LOG_FILTER: &str = "hook=info,pouch_lib=info,pouch=info";
 const APP_LOG_TARGETS: &[&str] = &["hook", "pouch_lib", "pouch"];
-
-// The entries of the menu bar that Pouch handles itself. Windows has no menu:
-// Tauri would put it into the window, above the page. There, WebView2 opens the
-// DevTools with F12, and an update announces itself.
-#[cfg(target_os = "macos")]
-const MENU_ID_CHECK_FOR_UPDATES: &str = "pouch.check_for_updates";
-#[cfg(target_os = "macos")]
-const MENU_ID_NEW_WINDOW: &str = "pouch.new_window";
-#[cfg(target_os = "macos")]
-const MENU_ID_OPEN_DEVTOOLS: &str = "pouch.open_devtools";
-#[cfg(target_os = "macos")]
-const MENU_ID_RELOAD: &str = "pouch.reload";
-#[cfg(target_os = "macos")]
-const MENU_ID_REVEAL_FOLDER: &str = "pouch.reveal_folder";
 
 pub fn run() {
     init_tracing();
@@ -83,144 +67,7 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
     #[cfg(target_os = "macos")]
-    let builder = builder
-        .menu(|handle| {
-            let open_devtools = MenuItemBuilder::with_id(MENU_ID_OPEN_DEVTOOLS, "Open DevTools")
-                .accelerator("F12")
-                .build(handle)?;
-
-            let check_for_updates =
-                MenuItemBuilder::with_id(MENU_ID_CHECK_FOR_UPDATES, "Check for Updates\u{2026}")
-                    .build(handle)?;
-
-            let reveal_folder =
-                MenuItemBuilder::with_id(MENU_ID_REVEAL_FOLDER, "Reveal Pouch Folder in Finder")
-                    .accelerator("CmdOrCtrl+Shift+O")
-                    .build(handle)?;
-            let reload = MenuItemBuilder::with_id(MENU_ID_RELOAD, "Reload from Config")
-                .accelerator("CmdOrCtrl+R")
-                .build(handle)?;
-            let view = SubmenuBuilder::new(handle, "View")
-                .item(&open_devtools)
-                .item(&reveal_folder)
-                .separator()
-                .item(&reload)
-                .build()?;
-
-            let new_window = MenuItemBuilder::with_id(MENU_ID_NEW_WINDOW, "New Window")
-                .accelerator("CmdOrCtrl+N")
-                .build(handle)?;
-
-            let pkg = handle.package_info();
-            // Display name shown in the macOS menu bar — must match the
-            // `productName` in `tauri.conf.json` ("Pouch") and the
-            // bundle name macOS displays in About / Hide / Quit, so the
-            // three menu entries read consistently. We deliberately do
-            // NOT use `pkg.name` here: that comes from Cargo's
-            // `package.name` ("pouch", lowercase per cargo convention)
-            // and would render "Hide pouch" / "Quit pouch" with a
-            // lowercase 'p' next to "About Pouch".
-            let product_name = "Pouch";
-            let about_metadata = AboutMetadata {
-                name: Some(product_name.to_string()),
-                version: Some(pkg.version.to_string()),
-                ..Default::default()
-            };
-
-            // <AppName> menu — Apple HIG-standard layout. Tauri
-            // automatically labels this submenu using the running
-            // process name on macOS (NSApp swaps in the bundle name),
-            // so the title we pass is just a placeholder.
-            //
-            // "Check for Updates…" is inserted directly after About
-            // (separated by a divider) per Apple HIG.
-            let app_submenu = SubmenuBuilder::new(handle, product_name)
-                .item(&PredefinedMenuItem::about(
-                    handle,
-                    Some(&format!("About {product_name}")),
-                    Some(about_metadata),
-                )?)
-                .item(&check_for_updates)
-                .separator()
-                .services()
-                .separator()
-                .item(&PredefinedMenuItem::hide(
-                    handle,
-                    Some(&format!("Hide {product_name}")),
-                )?)
-                .hide_others()
-                .show_all()
-                .separator()
-                .item(&PredefinedMenuItem::quit(
-                    handle,
-                    Some(&format!("Quit {product_name}")),
-                )?)
-                .build()?;
-
-            let file = SubmenuBuilder::new(handle, "File")
-                .item(&new_window)
-                .separator()
-                .close_window()
-                .build()?;
-
-            let edit = SubmenuBuilder::new(handle, "Edit")
-                .undo()
-                .redo()
-                .separator()
-                .cut()
-                .copy()
-                .paste()
-                .separator()
-                .select_all()
-                .build()?;
-
-            // Tagging this submenu with `WINDOW_SUBMENU_ID` is the
-            // key step that hands ownership to NSApp: Tauri's
-            // `init_app_menu` (see tauri/src/app.rs) looks up this
-            // id and calls `set_as_windows_menu_for_nsapp()`, which
-            // in turn makes macOS auto-populate the running window
-            // list (with `Cmd+`` cycling and a checkmark on the
-            // focused window) and append items like "Bring All to
-            // Front" — none of which we have to track ourselves.
-            let window = SubmenuBuilder::with_id(handle, tauri::menu::WINDOW_SUBMENU_ID, "Window")
-                .minimize()
-                .maximize()
-                .separator()
-                .close_window()
-                .build()?;
-
-            MenuBuilder::new(handle)
-                .item(&app_submenu)
-                .item(&file)
-                .item(&edit)
-                .item(&view)
-                .item(&window)
-                .build()
-        })
-        .on_menu_event(|app, event| {
-            if event.id() == MENU_ID_OPEN_DEVTOOLS {
-                if let Some(window) = window::front(app) {
-                    titlebar::toggle_devtools(&window);
-                }
-            }
-            if event.id() == MENU_ID_REVEAL_FOLDER {
-                if let Err(e) = util::reveal_pouch_folder() {
-                    tracing::warn!(
-                        target: "hook",
-                        "[menu] reveal_pouch_folder failed: {e}"
-                    );
-                }
-            }
-            if event.id() == MENU_ID_RELOAD {
-                reload_from_config(app);
-            }
-            if event.id() == MENU_ID_NEW_WINDOW {
-                prompt::new_window(app);
-            }
-            if event.id() == MENU_ID_CHECK_FOR_UPDATES {
-                tauri::async_runtime::spawn(updater::check_interactive(app.clone()));
-            }
-        });
+    let builder = builder.menu(menu::build).on_menu_event(menu::choose);
 
     let build_result = builder
         .setup(|app| {
@@ -495,14 +342,8 @@ fn is_app_target_directive(value: &str) -> bool {
         .any(|app_target| target == *app_target || target.starts_with(&format!("{app_target}::")))
 }
 
-/// Install a process-wide panic hook that funnels panics through `tracing`
-/// (target `hook`, level `error`) so panics on background threads —
-/// the proxy's workers on macOS, the threads that read and write files, Tauri
-/// event listeners, the WebView2 handlers — surface
-/// in the standard log stream instead of being silently swallowed when the
-/// default hook's stderr message races with the close path. Keeps the
-/// panic location/payload but does **not** abort: matches the default
-/// hook's "log + unwind" semantics.
+/// Write a panic to the log like everything else, whichever thread it is on. A
+/// release build ends after that (`panic = "abort"` in `Cargo.toml`).
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         tracing::error!(target: "hook", "[panic] {info}");
