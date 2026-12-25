@@ -2,11 +2,11 @@
 //! above the page. There, WebView2 opens the DevTools with F12, and an update
 //! announces itself.
 
-use objc2_app_kit::{NSApplication, NSEventModifierFlags};
-use objc2_foundation::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSWorkspace};
+use objc2_foundation::{ns_string, MainThreadMarker, NSURL};
 use tauri::menu::{
     AboutMetadata, Menu, MenuBuilder, MenuEvent, MenuItem, MenuItemBuilder, PredefinedMenuItem,
-    SubmenuBuilder, WINDOW_SUBMENU_ID,
+    SubmenuBuilder, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID,
 };
 use tauri::{AppHandle, Wry};
 
@@ -19,6 +19,7 @@ const NEW_WINDOW: &str = "pouch.new_window";
 const TOGGLE_DEVTOOLS: &str = "pouch.toggle_devtools";
 const RELOAD_CONFIG: &str = "pouch.reload_config";
 const REVEAL_FOLDER: &str = "pouch.reveal_folder";
+const HELP: &str = "pouch.help";
 
 /// The entries for the page in the front window.
 const RELOAD: &str = "pouch.page.reload";
@@ -133,8 +134,13 @@ pub(crate) fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .maximize()
         .build()?;
 
+    // By this id, macOS adds its search field for the menus.
+    let help = SubmenuBuilder::with_id(app, HELP_SUBMENU_ID, "Help")
+        .item(&entry(HELP, &format!("{NAME} Help"), None)?)
+        .build()?;
+
     MenuBuilder::new(app)
-        .items(&[&pouch, &file, &edit, &view, &history, &window])
+        .items(&[&pouch, &file, &edit, &view, &history, &window, &help])
         .build()
 }
 
@@ -172,6 +178,7 @@ pub(crate) fn choose(app: &AppHandle, event: MenuEvent) {
             }
         }
         RELOAD_CONFIG => crate::reload_from_config(app),
+        HELP => open_help(),
         REVEAL_FOLDER => {
             if let Err(e) = util::reveal_pouch_folder() {
                 tracing::warn!(target: "hook", "[menu] the folder did not open: {e}");
@@ -196,5 +203,17 @@ pub(crate) fn choose(app: &AppHandle, event: MenuEvent) {
                 browse::act(&window, action);
             }
         }
+    }
+}
+
+/// Show README.md in the browser of the user.
+fn open_help() {
+    let page = ns_string!(concat!(env!("CARGO_PKG_REPOSITORY"), "#readme"));
+    let opened = NSURL::URLWithString(page).is_some_and(|url| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        workspace.openURL(&url)
+    });
+    if !opened {
+        tracing::warn!(target: "hook", "[menu] {page} did not open");
     }
 }
