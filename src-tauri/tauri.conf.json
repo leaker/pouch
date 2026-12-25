@@ -23,6 +23,9 @@
       "../inject/global.js": "sample/inject/global.js",
       "../inject/www.leelib.com/leelib.js": "sample/inject/www.leelib.com/leelib.js"
     },
+    "macOS": {
+      "minimumSystemVersion": "14.0"
+    },
     "android": {
       "debugApplicationIdSuffix": ".debug"
     }

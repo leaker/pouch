@@ -22,6 +22,8 @@ Pouch turns any web page into a standalone desktop app on macOS and Windows, the
 
 ### macOS — Homebrew (recommended)
 
+Pouch needs macOS 14 (Sonoma) or later.
+
 ```bash
 brew install --cask leaker/tap/pouch
 ```
