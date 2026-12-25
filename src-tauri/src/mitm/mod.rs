@@ -3,8 +3,7 @@
 //! WKWebView through `127.0.0.1:<auto-port>` via Tauri's `macos-proxy` feature.
 //!
 //! [`proxy`] faces the web views, [`sites`] the internet, and [`handler`]
-//! decides between a file and the site. Hosts that Pouch cannot stand in for
-//! end up in [`learned`] and are passed on untouched.
+//! decides between a file and the site.
 //!
 //! Windows uses WebView2's `WebResourceRequested` API natively (see
 //! `hook/platform/windows.rs`) so we never need a proxy there. Module
@@ -12,9 +11,9 @@
 //! declaration in `lib.rs`; no inner cfg attribute is needed here.
 
 mod ca;
+mod connector;
 mod copy;
 mod handler;
-mod learned;
 mod network;
 mod proxy;
 mod sites;
@@ -61,19 +60,12 @@ pub fn start(cache: Cache) -> Result<u16, MitmError> {
         return Ok(port);
     }
 
-    // Load learned passthrough hosts before binding so the very first
-    // request after restart already benefits from prior learning.
-    match learned::load_learned_passthrough() {
-        Ok(n) => tracing::info!(target: "hook", "[mitm] loaded {n} learned passthrough entries"),
-        Err(e) => tracing::warn!(target: "hook", "[mitm] load learned passthrough failed: {e}"),
-    }
     allow_many_open_files();
+    remove_old_list();
 
-    let proxy = Arc::new(proxy::Proxy {
-        certificates: Arc::new(ca::load_or_create_authority()?),
-        sites: sites::Sites::new(&[])?,
-        cache,
-    });
+    let certificates = Arc::new(ca::load_or_create_authority()?);
+    let sites = sites::Sites::new(&[])?;
+    let proxy = Arc::new(proxy::Proxy::new(certificates, sites, cache));
 
     // Bind synchronously via std so we can read `local_addr()` and return the
     // port to the caller before any async work starts.
@@ -117,6 +109,17 @@ fn allow_many_open_files() {
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < ENOUGH {
             limit.rlim_cur = limit.rlim_max.min(ENOUGH);
             libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
+/// Up to version 2.1 Pouch kept a list of sites that it left alone.
+fn remove_old_list() {
+    if let Some(folder) = crate::util::macos_app_support_dir() {
+        let folder = folder.join("cache");
+        if std::fs::remove_file(folder.join("learned_passthrough.db")).is_ok() {
+            // Only works if nothing else is in there.
+            let _ = std::fs::remove_dir(folder);
         }
     }
 }

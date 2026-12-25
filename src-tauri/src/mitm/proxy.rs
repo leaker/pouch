@@ -2,9 +2,10 @@
 //! every site, for http as well as for https, and Pouch answers in the place of
 //! the site at the other end of it.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use http::uri::{Authority, Scheme};
@@ -16,23 +17,34 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{rustls, TlsAcceptor};
 use tracing::{debug, error, warn};
 
 use super::ca::Authority as CertificateAuthority;
-use super::learned;
+use super::connector::BoxError;
 use super::sites::{self, Body, Sites};
 use crate::cache_store::Cache;
 
-type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+type Result<T> = std::result::Result<T, BoxError>;
 
 pub struct Proxy {
-    pub certificates: Arc<CertificateAuthority>,
+    certificates: Arc<CertificateAuthority>,
     pub sites: Sites,
     pub cache: Cache,
+    /// Sites that the web view only believes with their real certificate.
+    refused: Mutex<HashSet<Authority>>,
 }
 
 impl Proxy {
+    pub fn new(certificates: Arc<CertificateAuthority>, sites: Sites, cache: Cache) -> Self {
+        Self {
+            certificates,
+            sites,
+            cache,
+            refused: Mutex::default(),
+        }
+    }
+
     pub async fn run(self: Arc<Self>, listener: TcpListener) {
         loop {
             match listener.accept().await {
@@ -88,26 +100,32 @@ impl Proxy {
         let Some(&first) = stream.fill_buf().await?.first() else {
             return Ok(());
         };
+        if first.is_ascii_uppercase() {
+            return self.serve(stream, Scheme::HTTP, site).await;
+        }
         let is_tls = first == 0x16;
-        let is_http = first.is_ascii_uppercase();
-        if !(is_tls || is_http) || learned::is_learned_passthrough(site.as_str()) {
+        if !is_tls || self.refused().contains(&site) {
             debug!(target: "hook", "[mitm] not intercepted: {site}");
             let mut server = self.sites.connect(&site).await?;
             tokio::io::copy_bidirectional(&mut stream, &mut server).await?;
             return Ok(());
         }
-        if is_http {
-            return self.serve(stream, Scheme::HTTP, site).await;
-        }
         let tls = TlsAcceptor::from(self.certificates.server_config(site.host())?);
         match tls.accept(stream).await {
             Ok(stream) => self.serve(stream, Scheme::HTTPS, site).await,
             Err(e) => {
-                warn!(target: "hook", "[mitm] no secure connection for {site}: {e}");
-                learned::consider(site.as_str(), &e);
-                Ok(())
+                let reason = e.get_ref().and_then(|e| e.downcast_ref());
+                if let Some(rustls::Error::AlertReceived(alert)) = reason {
+                    warn!(target: "hook", "[mitm] the web view refuses our certificate for {site}: {alert:?}");
+                    self.refused().insert(site);
+                }
+                Err(e.into())
             }
         }
+    }
+
+    fn refused(&self) -> MutexGuard<'_, HashSet<Authority>> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Answer the requests to a site.

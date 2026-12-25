@@ -26,7 +26,10 @@ use tokio::time::timeout;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::rustls::version::TLS13;
+use tokio_rustls::rustls::{
+    ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion, ALL_VERSIONS,
+};
 use tokio_rustls::{client, server, TlsAcceptor, TlsConnector};
 use tower_service::Service;
 
@@ -60,10 +63,14 @@ impl Service<Name> for Resolver {
     }
 }
 
+static ONLY_TLS_1_3: &[&SupportedProtocolVersion] = &[&TLS13];
+
 /// Someone who vouches for certificates.
 struct Root {
     certificate: String,
     authority: Arc<Authority>,
+    /// Of TLS, for the sites.
+    versions: &'static [&'static SupportedProtocolVersion],
 }
 
 impl Root {
@@ -73,6 +80,7 @@ impl Root {
         Self {
             certificate,
             authority,
+            versions: ALL_VERSIONS,
         }
     }
 
@@ -84,7 +92,13 @@ impl Root {
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut config = ServerConfig::clone(&self.authority.server_config("site.test").unwrap());
+        let certificate = self.authority.server_config("site.test").unwrap();
+        let crypto = Arc::new(aws_lc_rs::default_provider());
+        let mut config = ServerConfig::builder_with_provider(crypto)
+            .with_protocol_versions(self.versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::clone(&certificate.cert_resolver));
         config.alpn_protocols = protocols
             .iter()
             .map(|name| name.as_bytes().into())
@@ -150,11 +164,9 @@ impl World {
         let folder = tempfile::tempdir().unwrap();
         let cache = Cache::at(folder.path());
         let root = native_tls::Certificate::from_pem(theirs.certificate.as_bytes()).unwrap();
-        let proxy = Arc::new(Proxy {
-            certificates: Arc::clone(&ours.authority),
-            sites: Sites::new(&[root]).unwrap(),
-            cache: cache.clone(),
-        });
+        let sites = Sites::new(&[root]).unwrap();
+        let proxy = Proxy::new(Arc::clone(&ours.authority), sites, cache.clone());
+        let proxy = Arc::new(proxy);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(proxy.run(listener));
@@ -176,13 +188,13 @@ impl World {
         stream
     }
 
-    /// Connect to a site as a page would, and expect a certificate of `root`.
+    /// Connect to a site as a page would, and insist on a certificate of `root`.
     async fn secure_tunnel(
         &self,
         site: &str,
         protocols: &[&str],
         root: &Root,
-    ) -> client::TlsStream<TcpStream> {
+    ) -> std::io::Result<client::TlsStream<TcpStream>> {
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from_pem_slice(root.certificate.as_bytes()).unwrap())
@@ -201,11 +213,12 @@ impl World {
         let name = ServerName::try_from(name).unwrap();
         let stream = self.tunnel(site).await;
         let connector = TlsConnector::from(Arc::new(config));
-        connector.connect(name, stream).await.unwrap()
+        connector.connect(name, stream).await
     }
 
     async fn page(&self, site: &str, protocol: &str) -> Page {
         let stream = self.secure_tunnel(site, &[protocol], &self.ours).await;
+        let stream = stream.unwrap();
         assert_eq!(
             stream.get_ref().1.alpn_protocol(),
             Some(protocol.as_bytes())
@@ -612,8 +625,12 @@ async fn websockets_are_up_to_page_and_site() {
              Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
         )
     };
+    let tunnel = async || {
+        let tunnel = world.secure_tunnel(&site, &["http/1.1"], &world.ours).await;
+        tunnel.unwrap()
+    };
     within(20, async {
-        let mut socket = world.secure_tunnel(&site, &["http/1.1"], &world.ours).await;
+        let mut socket = tunnel().await;
         socket.write_all(request("/chat").as_bytes()).await.unwrap();
         let answer = read_head(&mut socket).await;
         assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
@@ -627,13 +644,76 @@ async fn websockets_are_up_to_page_and_site() {
         let _ = socket.read_to_end(&mut messages).await;
         assert_eq!(messages, b"hello world");
 
-        let mut socket = world.secure_tunnel(&site, &["http/1.1"], &world.ours).await;
+        let mut socket = tunnel().await;
         socket
             .write_all(request("/refused").as_bytes())
             .await
             .unwrap();
         let answer = read_head(&mut socket).await;
         assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+    })
+    .await;
+}
+
+/// The TLS of the system does not speak it.
+#[tokio::test]
+async fn sites_may_insist_on_tls_1_3() {
+    let mut world = World::new().await;
+    world.theirs.versions = ONLY_TLS_1_3;
+    for (protocol, expected) in [("h2", "HTTP/2.0 data"), ("http/1.1", "HTTP/1.1 data")] {
+        let answer = |req: Request<Incoming>| async move {
+            let version = req.version();
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let body = str::from_utf8(&body).unwrap();
+            Response::new(full(format!("{version:?} {body}")))
+        };
+        let port = world.theirs.answering(&[protocol], answer).await;
+        within(20, async {
+            let mut page = world.page(&format!("site.test:{port}"), "h2").await;
+            let answer = page.send(Request::post("/").body(full("data")).unwrap());
+            let answer = answer.await.into_body().collect().await.unwrap();
+            assert_eq!(answer.to_bytes(), expected);
+        })
+        .await;
+    }
+}
+
+/// Nobody but the real site may answer, no matter which TLS talks to it.
+#[tokio::test]
+async fn certificates_have_to_be_right() {
+    let world = World::new().await;
+    let mut nobody = Root::new();
+    for versions in [ALL_VERSIONS, ONLY_TLS_1_3] {
+        nobody.versions = versions;
+        let answer = |_| async { Response::new(full("answer")) };
+        let unknown = nobody.answering(&["h2"], answer).await;
+        let known = world.theirs.answering(&["h2"], answer).await;
+        for (site, status) in [
+            (format!("site.test:{unknown}"), StatusCode::BAD_GATEWAY),
+            (format!("other.test:{known}"), StatusCode::BAD_GATEWAY),
+            (format!("site.test:{known}"), StatusCode::OK),
+        ] {
+            let mut page = within(20, world.page(&site, "h2")).await;
+            assert_eq!(within(20, page.get("/")).await.0, status, "{site}");
+        }
+    }
+}
+
+/// macOS itself knows the certificates of some sites.
+#[tokio::test]
+async fn refused_certificates_are_not_shown_again() {
+    let world = World::new().await;
+    let answer = |_| async { Response::new(full("answer")) };
+    let port = world.theirs.answering(&["h2"], answer).await;
+    let (site, other) = (format!("site.test:{port}"), format!("other.test:{port}"));
+    let real = async || world.secure_tunnel(&site, &["h2"], &world.theirs).await;
+    within(20, async {
+        assert!(real().await.is_err());
+        while real().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Only there.
+        world.page(&other, "h2").await;
     })
     .await;
 }

@@ -1,4 +1,4 @@
-//! The connections from the proxy to the sites.
+//! The requests from the proxy to the sites.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -6,25 +6,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http::uri::{Authority, Scheme};
+use http::uri::Authority;
 use http::{header, HeaderMap, HeaderValue, Method, Request, Response, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Body as _, Bytes, Frame, Incoming, SizeHint};
-use hyper_tls::HttpsConnector;
-#[cfg(not(test))]
-use hyper_util::client::legacy::connect::dns::GaiResolver as Resolver;
-use hyper_util::client::legacy::connect::{capture_connection, Connected, HttpConnector};
+use hyper_util::client::legacy::connect::{capture_connection, Connected};
 use hyper_util::client::legacy::{Builder, Client, Error};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-use native_tls::{Certificate, TlsConnector};
+use native_tls::Certificate;
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tower_service::Service;
 
+use super::connector::{BoxError, Connector};
 use super::network::Network;
-#[cfg(test)]
-use super::tests::Resolver;
 use super::MitmError;
 
 pub type Body = UnsyncBoxBody<Bytes, hyper::Error>;
@@ -35,8 +30,6 @@ pub const MAX_HEADERS: u32 = 256 * 1024;
 /// Browsers open as many to a site at the same time. Some sites turn down more,
 /// and Pouch passes the requests of a page on as fast as they come.
 const MAX_CONNECTIONS: usize = 6;
-
-type Connector = HttpsConnector<HttpConnector<Resolver>>;
 
 pub fn empty() -> Body {
     Empty::new().map_err(|never| match never {}).boxed_unsync()
@@ -49,12 +42,8 @@ pub fn full(body: impl Into<Bytes>) -> Body {
 
 /// Sends requests to the sites, over connections that stay open for the next
 /// ones.
-///
-/// It uses the TLS of the system. That accepts what the keychain trusts, and
-/// it still reaches old servers that rustls refuses.
 pub struct Sites {
-    tcp: HttpConnector<Resolver>,
-    https: Connector,
+    connector: Connector,
     client: Builder,
     /// The open connections, and the network they belong to.
     pages: Mutex<(Network, Client<Connector, Body>)>,
@@ -66,25 +55,7 @@ pub struct Sites {
 impl Sites {
     /// `roots` are trusted in addition to the keychain.
     pub fn new(roots: &[Certificate]) -> Result<Self, MitmError> {
-        let mut tcp = HttpConnector::new_with_resolver(Resolver::new());
-        tcp.enforce_http(false);
-        tcp.set_nodelay(true);
-        tcp.set_connect_timeout(Some(Duration::from_secs(30)));
-        // Notice when the other end is gone.
-        tcp.set_keepalive(Some(Duration::from_secs(30)));
-        tcp.set_keepalive_interval(Some(Duration::from_secs(10)));
-        tcp.set_keepalive_retries(Some(3));
-
-        let connector = |protocols: &[&str]| {
-            let mut tls = TlsConnector::builder();
-            for root in roots {
-                tls.add_root_certificate(root.clone());
-            }
-            let tls = tls.request_alpns(protocols).build();
-            let tls = tls.map_err(|e| MitmError::Build(e.to_string()))?;
-            Ok::<_, MitmError>(HttpsConnector::from((tcp.clone(), tls.into())))
-        };
-        let https = connector(&["h2", "http/1.1"])?;
+        let connector = Connector::new(roots, &["h2", "http/1.1"])?;
         let mut client = Client::builder(TokioExecutor::new());
         client
             .timer(TokioTimer::new())
@@ -101,14 +72,13 @@ impl Sites {
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true);
         Ok(Self {
-            pages: Mutex::new((Network::now(), client.build(https.clone()))),
+            pages: Mutex::new((Network::now(), client.build(connector.clone()))),
             sockets: client
                 .clone()
                 .pool_max_idle_per_host(0)
-                .build(connector(&["http/1.1"])?),
+                .build(Connector::new(roots, &["http/1.1"])?),
             turns: Mutex::default(),
-            tcp,
-            https,
+            connector,
             client,
         })
     }
@@ -166,7 +136,7 @@ impl Sites {
         let mut pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
         if !now.is_same_as(&pages.0) {
             tracing::debug!(target: "hook", "[mitm] new connections for a new network");
-            *pages = (now, self.client.build(self.https.clone()));
+            *pages = (now, self.client.build(self.connector.clone()));
         }
         pages.1.clone()
     }
@@ -180,16 +150,8 @@ impl Sites {
     }
 
     /// A bare connection to a site.
-    pub async fn connect(
-        &self,
-        site: &Authority,
-    ) -> Result<TcpStream, Box<dyn std::error::Error + Send + Sync>> {
-        let uri = Uri::builder()
-            .scheme(Scheme::HTTP)
-            .authority(site.clone())
-            .path_and_query("/")
-            .build()?;
-        Ok(self.tcp.clone().call(uri).await?.into_inner())
+    pub async fn connect(&self, site: &Authority) -> Result<TcpStream, BoxError> {
+        self.connector.tcp(site).await
     }
 }
 

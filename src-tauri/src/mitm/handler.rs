@@ -13,7 +13,6 @@ use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use super::copy::{self, Copied};
-use super::learned;
 use super::proxy::{describe, Proxy};
 use super::sites::{self, Answer, Body};
 use crate::cache_store::{Cache, Metadata};
@@ -58,10 +57,9 @@ impl Proxy {
         }
 
         let sent = Instant::now();
-        let site = req.uri().authority().map(ToString::to_string);
         let mut res = match self.sites.send(req.map(BodyExt::boxed_unsync)).await {
             Ok(res) => res,
-            Err(e) => return failed(&url, site, &e),
+            Err(e) => return failed(&url, &e),
         };
         if sent.elapsed() > *SLOW {
             warn!(target: "hook", "[mitm] {} ms until the answer from {url}", sent.elapsed().as_millis());
@@ -84,11 +82,10 @@ impl Proxy {
     /// bytes, so it does not matter what the two ends agree on.
     async fn open_socket(&self, mut req: Request<Incoming>) -> Response<Body> {
         let url = req.uri().to_string();
-        let site = req.uri().authority().map(ToString::to_string);
         let page_end = hyper::upgrade::on(&mut req);
         let mut res = match self.sites.open_socket(req.map(BodyExt::boxed_unsync)).await {
             Ok(res) => res,
-            Err(e) => return failed(&url, site, &e),
+            Err(e) => return failed(&url, &e),
         };
         if res.status() == StatusCode::SWITCHING_PROTOCOLS {
             let site_end = hyper::upgrade::on(&mut res);
@@ -110,15 +107,8 @@ impl Proxy {
     }
 }
 
-fn failed(
-    url: &str,
-    site: Option<String>,
-    error: &hyper_util::client::legacy::Error,
-) -> Response<Body> {
+fn failed(url: &str, error: &hyper_util::client::legacy::Error) -> Response<Body> {
     warn!(target: "hook", "[mitm] no answer from {url}: {}", describe(error));
-    if let Some(site) = site {
-        learned::consider(&site, error);
-    }
     let mut response = Response::new(sites::empty());
     *response.status_mut() = StatusCode::BAD_GATEWAY;
     response
