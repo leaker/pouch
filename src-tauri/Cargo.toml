@@ -33,11 +33,7 @@ serde_json = "1"
 toml = "1"
 # Opens the releases page in the default browser from the update dialogs.
 open = "5"
-tokio = { version = "1", features = ["fs", "sync", "io-util", "macros", "rt-multi-thread"] }
-# `native-tls` is the system's TLS stack, the same choice as the proxy's
-# upstream connector on macOS: it reaches old servers that rustls refuses, and
-# Windows builds need no C crypto library.
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "stream", "gzip", "brotli", "deflate", "zstd", "cookies"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 regex = "1"
 tempfile = "3"
 percent-encoding = "2"
@@ -55,10 +51,12 @@ crc32fast = "1"
 # the binary so we don't depend on the system libsqlite3 version (~700KB).
 rusqlite = { version = "0.44", features = ["bundled"] }
 
-# Windows-specific deps for the WebView2 native interceptor (phase H).
-# Versions aligned with what wry / tauri 2.x already pull in via the current
-# Cargo.lock to avoid multiple-versions conflicts.
+# `webview2-com` and `windows` are for the interceptor
+# (`src/hook/platform/windows.rs`) and follow the versions that wry uses.
 [target.'cfg(target_os = "windows")'.dependencies]
+# Looks for updates (`src/updater.rs`); macOS has a Tauri plugin for that.
+# `native-tls` is the TLS of the system, so no C crypto library is needed.
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "system-proxy"] }
 # Message boxes (`src/dialog.rs`). Not `tauri-plugin-dialog`, which wraps this
 # crate: that plugin also replaces `alert()` and `confirm()` in every page with
 # calls that Pouch's pages may not make, so `confirm()` returned a promise and
@@ -67,10 +65,7 @@ rfd = { version = "0.18", default-features = false, features = ["common-controls
 # Copies `scoop update pouch` to the clipboard from the update notice.
 arboard = { version = "3", default-features = false }
 webview2-com = "0.39"
-# `Win32_UI_Shell` is required for `SHCreateMemStream` (used by phase H to
-# build response IStreams from owned `Vec<u8>` bodies — see hook/platform/windows.rs).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Shell"] }
-windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 
 # macOS-specific deps.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -133,10 +128,6 @@ tokio-native-tls = "0.3"
 # cache write-through (`BodyExt::collect`). Already in the lockfile via
 # hudsucker's transitive deps; promoting to a direct edge for clarity.
 http-body-util = "0.1"
-
-[dev-dependencies]
-mockito = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 
 [profile.release]
 lto = true

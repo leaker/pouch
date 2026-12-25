@@ -1,536 +1,364 @@
-//! Windows native interception via the WebView2 `WebResourceRequested` event.
+//! Windows: every web view gets two handlers.
 //!
-//! # Design
+//! - `WebResourceRequested` runs before a request leaves. If there is a file
+//!   for it, that is the answer. Otherwise the web view goes on by itself, with
+//!   its own cookies, redirects and streaming.
+//! - `WebResourceResponseReceived` then saves a copy of what the site sent.
 //!
-//! 1. `intercept_requests()` is called for every window (`crate::window`),
-//!    before it loads its first page. It needs a finished `WebviewWindow` to
-//!    reach the WebView2 controller.
+//! WebView2 calls both on the UI thread, and its objects can only be used
+//! there. Files are read and written on other threads, and a request waits (a
+//! "deferral") until its answer has come back to the UI thread.
 //!
-//! 2. We acquire `ICoreWebView2Controller` + `ICoreWebView2Environment` via
-//!    Tauri's `with_webview` bridge. The closure is dispatched onto the UI
-//!    thread by Tauri internally; we register the filter + handler synchronously
-//!    inside it.
+//! What WebView2 does not do (measured with runtime 159):
 //!
-//! 3. Filter registration prefers `ICoreWebView2_22.AddWebResourceRequestedFilterWithRequestSourceKinds`
-//!    so iframes / shared workers / service workers are also captured. On
-//!    Runtime < 1.0.2210.55 we fall back to `AddWebResourceRequestedFilter`
-//!    which only covers document/iframe top-level loads.
-//!
-//! 4. The `WebResourceRequested` handler runs on the UI thread. We snapshot the
-//!    request URL + headers, take a `Deferral`, then drive `policy::evaluate`
-//!    on a multi-thread tokio runtime. When the future completes we hop back
-//!    to the UI thread (via `AppHandle::run_on_main_thread`) before calling
-//!    `args.SetResponse(...)` + `deferral.Complete()` — both COM calls must
-//!    happen on the originating thread.
-//!
-//! 5. To bridge the COM-not-Send gap, we wrap the event args, deferral, and
-//!    environment handles in a small `unsafe impl Send` newtype. The wrapper
-//!    is only ever read on the UI thread (via `run_on_main_thread`); the
-//!    tokio worker holds it as opaque ownership and does not touch any
-//!    COM methods. The handles' refcount manipulation that does happen on
-//!    Drop in the worker thread (if `run_on_main_thread` fails and we drop
-//!    on the tokio thread) is `Release`, which is apartment-neutral for
-//!    free-threaded marshallable interfaces.
-//!
-//! # Local-host bypass
-//!
-//! Tauri's dev-server (and the production index) is served from
-//! `127.0.0.1` / `localhost`. Hooking those would intercept the trampoline
-//! page itself — we only want to hook the remote URL the trampoline navigates
-//! to. `is_local_host` short-circuits the handler in that case and we do not
-//! call `SetResponse`, leaving the webview to handle the request natively.
-//!
-//! # Conditional headers
-//!
-//! `http_fetcher::fetch` strips conditional request headers
-//! (`If-None-Match` / `If-Modified-Since` / `If-Match` / `If-Unmodified-Since` /
-//! `If-Range`) before forwarding upstream — we just transparently forward
-//! whatever the webview sent and let the fetcher clean it up.
-//!
-//! # Why not `tauri::async_runtime`
-//!
-//! Tauri's runtime is single-threaded and shared with the main loop. We need
-//! a worker pool so policy IO can't starve the UI thread.
-//!
-//! # `Bypass` semantics
-//!
-//! `Decision::Bypass` from policy means "we tried to handle this and failed
-//! (timeout, non-2xx, body read error, etc.); surface a network error to the
-//! webview". We return a `502 Bad Gateway` with an `X-Hook-Bypass-Reason`
-//! header so the webview shows a network failure (rather than rendering as
-//! if the upstream returned content). This is consistent with `policy.rs`'s
-//! contract that `Bypass` is **not** "fall through to the default loader" —
-//! once we accepted the WebResourceRequested filter for this URL, the webview
-//! expects us to produce a response. (The local-host short circuit above
-//! never reaches policy and **does** fall through, which is the intended
-//! divergence — see module docs in `policy.rs`.)
+//! - It reports no responses to requests of web workers, and has no content for
+//!   the page of a frame from another site. Files answer these requests too,
+//!   but the user has to put them there.
+//! - It tells nothing about a frame from another site that is itself inside a
+//!   frame from another site. Only the address of its page is intercepted.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
+use tauri::webview::PlatformWebview;
 use tauri::{AppHandle, Manager, WebviewWindow};
-use tokio::runtime::Runtime as TokioRuntime;
 use tracing::{debug, error, warn};
-use webview2_com::take_pwstr;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Deferral, ICoreWebView2Environment,
-    ICoreWebView2WebResourceRequestedEventArgs, ICoreWebView2WebResourceResponse, ICoreWebView2_22,
+    ICoreWebView2HttpHeadersCollectionIterator, ICoreWebView2Profile2,
+    ICoreWebView2WebResourceRequest, ICoreWebView2WebResourceRequestedEventArgs,
+    ICoreWebView2WebResourceResponseReceivedEventArgs, ICoreWebView2_13, ICoreWebView2_2,
+    ICoreWebView2_22, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
 };
-use webview2_com::WebResourceRequestedEventHandler;
-use windows::core::{Interface, HSTRING, PWSTR};
+use webview2_com::{
+    take_pwstr, ClearBrowsingDataCompletedHandler, WebResourceRequestedEventHandler,
+    WebResourceResponseReceivedEventHandler, WebResourceResponseViewGetContentCompletedHandler,
+};
+use windows::core::{w, Interface, Result, BOOL, HSTRING, PWSTR};
+use windows::Win32::System::Com::IStream;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use crate::cache_store::Cache;
-use crate::hook::policy::{self, Decision};
-use crate::hook::protocol_bypass;
-use crate::hook::websocket;
+use crate::hook::policy;
 
-/// Multi-thread tokio runtime used to drive `policy::evaluate` from the
-/// `WebResourceRequested` handler.
-static TOKIO_RT: OnceLock<TokioRuntime> = OnceLock::new();
-
-fn rt() -> &'static TokioRuntime {
-    TOKIO_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("hook-tokio")
-            .build()
-            .expect("failed to build tokio runtime for the Windows interceptor")
-    })
-}
-
-/// Answer `window`'s requests from the cache where possible. A window without
-/// the handler still works, only uncached, so a failure is logged and no more.
+/// Answer `window`'s requests from `overrides/` where possible, and save what
+/// it loads. A window without the handlers still works, so a failure is logged
+/// and no more.
 pub(crate) fn intercept_requests(window: &WebviewWindow) {
-    // Building the runtime here keeps the first request from paying for it.
-    let _ = rt();
     let app = window.app_handle().clone();
     let label = window.label().to_owned();
     let dispatched = window.with_webview(move |webview| {
         // SAFETY: Tauri runs the closure on the UI thread, with the window's
         // live web view.
-        match unsafe { install_webview2_handler(&webview, app) } {
-            Ok(()) => debug!(target: "hook", "[hook][win] {label}: requests are intercepted"),
-            Err(e) => {
-                error!(target: "hook", "[hook][win] {label}: requests are NOT intercepted: {e}")
-            }
+        match unsafe { add_handlers(&webview, app) } {
+            Ok(()) => debug!(target: "hook", "{label}: requests are intercepted"),
+            Err(e) => error!(target: "hook", "{label}: requests are NOT intercepted: {e}"),
         }
     });
     if let Err(e) = dispatched {
-        error!(target: "hook", "[hook][win] {}: requests are NOT intercepted: {e}", window.label());
+        error!(target: "hook", "{}: requests are NOT intercepted: {e}", window.label());
     }
 }
 
-/// Inner installer running on the UI thread. Acquires the ICoreWebView2 +
-/// environment from the `PlatformWebview` handle, registers the URL filters,
-/// and attaches the event handler. The `app` handle is captured by the handler
-/// for cross-thread main-thread dispatch.
-unsafe fn install_webview2_handler(
-    webview: &tauri::webview::PlatformWebview,
-    app: AppHandle,
-) -> windows::core::Result<()> {
+unsafe fn add_handlers(webview: &PlatformWebview, app: AppHandle) -> Result<()> {
+    let core = webview.controller().CoreWebView2()?;
+    add_filters(&core)?;
+
     let environment = webview.environment();
-    let core: ICoreWebView2 = webview.controller().CoreWebView2()?;
-
-    register_filters(&core);
-
-    let environment_for_handler = environment.clone();
-    let handler = WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
-        if let Some(args) = args {
-            // The handler closure must not propagate Rust panics into COM.
-            // Errors from our internal logic are logged and the request is
-            // dropped (the webview will handle it natively as a fallback).
-            handle_request(args, &environment_for_handler, &app);
-        }
+    let for_requests = app.clone();
+    let requested = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        // Without an answer the web view loads the address by itself.
+        on_request(args, &environment, &for_requests)
+            .unwrap_or_else(|e| warn!(target: "hook", "a request was not looked at: {e}"));
+        Ok(())
+    }));
+    let received = WebResourceResponseReceivedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        on_response(&args, &app)
+            .unwrap_or_else(|e| warn!(target: "hook", "a response was not looked at: {e}"));
         Ok(())
     }));
 
-    let mut token: i64 = 0;
-    core.add_WebResourceRequested(&handler, &mut token)
+    let mut token = 0;
+    core.add_WebResourceRequested(&requested, &mut token)?;
+    core.cast::<ICoreWebView2_2>()?
+        .add_WebResourceResponseReceived(&received, &mut token)
 }
 
-/// Register URL prefix filters for http/https. Prefers the
-/// `ICoreWebView2_22` API (covers iframes / workers / service workers) and
-/// falls back to the legacy filter on older WebView2 Runtimes.
-unsafe fn register_filters(core: &ICoreWebView2) {
-    if let Ok(c22) = core.cast::<ICoreWebView2_22>() {
-        for prefix in ["https://*", "http://*"] {
-            let h = HSTRING::from(prefix);
-            if let Err(e) = c22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                &h,
+/// Without a filter, `WebResourceRequested` never runs.
+unsafe fn add_filters(core: &ICoreWebView2) -> Result<()> {
+    let newer = core.cast::<ICoreWebView2_22>();
+    if newer.is_err() {
+        // Before runtime 120 (end of 2023).
+        warn!(target: "hook", "an old WebView2 runtime: requests of web workers are not intercepted");
+    }
+    for addresses in [w!("https://*"), w!("http://*")] {
+        match &newer {
+            Ok(newer) => newer.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                addresses,
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                 COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-            ) {
-                warn!(target: "hook", "[hook][win] AddWebResourceRequestedFilterWithRequestSourceKinds({}) failed: {}", prefix, e);
-            }
-        }
-        debug!(target: "hook", "[hook][win] using ICoreWebView2_22 filter (covers iframes/workers)");
-    } else {
-        warn!(target: "hook", "[hook][win] ICoreWebView2_22 unavailable; falling back to legacy filter (only document/iframe loads will be intercepted). Update WebView2 Runtime to >= 1.0.2210.55 for full coverage.");
-        for prefix in ["https://*", "http://*"] {
-            let h = HSTRING::from(prefix);
-            if let Err(e) =
-                core.AddWebResourceRequestedFilter(&h, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
-            {
-                warn!(target: "hook", "[hook][win] AddWebResourceRequestedFilter({}) failed: {}", prefix, e);
-            }
+            )?,
+            Err(_) => core
+                .AddWebResourceRequestedFilter(addresses, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
         }
     }
+    Ok(())
 }
 
-/// Handle a single `WebResourceRequested` event. Runs on the UI thread; must
-/// not block on policy. Snapshots the request, takes a deferral, spawns onto
-/// the tokio runtime, then hops back to the UI thread to deliver the response.
-fn handle_request(
+/// Let a request wait until it is known whether a file answers it.
+unsafe fn on_request(
     args: ICoreWebView2WebResourceRequestedEventArgs,
     environment: &ICoreWebView2Environment,
     app: &AppHandle,
-) {
-    let (url, method, header_map) = match unsafe { snapshot_request(&args) } {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(target: "hook", "[hook][win] snapshot_request failed: {}", e);
-            return;
-        }
+) -> Result<()> {
+    let Some(request) = read_request(&args.Request()?)? else {
+        return Ok(());
     };
-
-    // Only GET is cacheable / hookable. Returning without calling SetResponse
-    // lets the webview perform the request natively.
-    if !method.eq_ignore_ascii_case("GET") {
-        return;
-    }
-
-    // WebSocket opening handshakes must not enter the cache/fetch policy.
-    // Leaving the event without SetResponse lets WebView2 continue its
-    // native upgrade path.
-    if websocket::is_websocket_upgrade(&header_map) {
-        debug!(
-            target: "hook",
-            "[hook][win] decision=websocket/bypass_cache method={} url={}",
-            method,
-            url
-        );
-        return;
-    }
-
-    if let Some(reason) = protocol_bypass::request_bypass_reason(&header_map) {
-        debug!(
-            target: "hook",
-            "[hook][win] decision=protocol/bypass_cache reason={} method={} url={}",
-            reason.as_str(),
-            method,
-            url
-        );
-        return;
-    }
-
-    // Local-host bypass. Tauri's dev server / production trampoline is local;
-    // never hook it.
-    let host = url::Url::parse(&url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .unwrap_or_default();
-    if is_local_host(&host) {
-        return;
-    }
-
-    let deferral = match unsafe { args.GetDeferral() } {
-        Ok(d) => d,
-        Err(e) => {
-            warn!(target: "hook", "[hook][win] GetDeferral failed url={} err={}", url, e);
-            return;
-        }
-    };
-
-    let pending = HandlerHandles {
-        args,
-        deferral,
+    let waiting = UiThreadOnly(WaitingRequest {
+        deferral: args.GetDeferral()?,
         environment: environment.clone(),
-    };
-    let app_for_dispatch = app.clone();
-    let cache = app.state::<Cache>().inner().clone();
-    let url_for_log = url.clone();
-
-    rt().spawn(async move {
-        let decision = policy::evaluate(&cache, &url, &header_map).await;
-
-        // Hop back to the UI thread before touching the COM args / deferral.
-        // `run_on_main_thread` requires `Send + 'static`; `HandlerHandles`
-        // satisfies that via the `unsafe impl Send` justification documented
-        // on the type itself. `url` is moved (not borrowed) into the closure
-        // so the dispatched function has no lifetime ties back to the future.
-        let dispatch_result = app_for_dispatch.run_on_main_thread(move || {
-            apply_decision_on_ui_thread(pending, &url, decision);
-        });
-        if let Err(e) = dispatch_result {
-            warn!(target: "hook", "[hook][win] run_on_main_thread failed url={} err={}", url_for_log, e);
-            // Without main-thread dispatch we cannot SetResponse / Complete —
-            // the request will remain stuck until the webview times it out.
-            // There's no safe fallback that doesn't risk calling COM from
-            // the wrong thread.
-        }
-    });
-}
-
-/// Snapshot URL + method + headers from the request. All extraction happens on
-/// the UI thread before we spawn the tokio task.
-unsafe fn snapshot_request(
-    args: &ICoreWebView2WebResourceRequestedEventArgs,
-) -> Result<(String, String, http::HeaderMap), String> {
-    let request = args.Request().map_err(|e| format!("args.Request(): {e}"))?;
-
-    let mut url_pwstr = PWSTR::null();
-    request
-        .Uri(&mut url_pwstr)
-        .map_err(|e| format!("request.Uri(): {e}"))?;
-    let url = take_pwstr(url_pwstr);
-
-    let mut method_pwstr = PWSTR::null();
-    request
-        .Method(&mut method_pwstr)
-        .map_err(|e| format!("request.Method(): {e}"))?;
-    let method = take_pwstr(method_pwstr);
-
-    let header_map = headers_to_http(&request).unwrap_or_else(|e| {
-        warn!(target: "hook", "[hook][win] header iteration failed (forwarding empty header set) err={}", e);
-        http::HeaderMap::new()
-    });
-
-    Ok((url, method, header_map))
-}
-
-/// Iterate `ICoreWebView2HttpRequestHeaders` into `http::HeaderMap`. Invalid
-/// header names/values (per `http`'s strict validation) are dropped with a
-/// debug log rather than failing the whole conversion.
-unsafe fn headers_to_http(
-    request: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2WebResourceRequest,
-) -> Result<http::HeaderMap, String> {
-    let mut out = http::HeaderMap::new();
-    let headers = request
-        .Headers()
-        .map_err(|e| format!("request.Headers(): {e}"))?;
-    let iter = headers
-        .GetIterator()
-        .map_err(|e| format!("Headers.GetIterator(): {e}"))?;
-
-    let mut has_current = windows::core::BOOL::default();
-    iter.HasCurrentHeader(&mut has_current)
-        .map_err(|e| format!("HasCurrentHeader: {e}"))?;
-    while has_current.as_bool() {
-        let mut key_pwstr = PWSTR::null();
-        let mut val_pwstr = PWSTR::null();
-        iter.GetCurrentHeader(&mut key_pwstr, &mut val_pwstr)
-            .map_err(|e| format!("GetCurrentHeader: {e}"))?;
-        let key = take_pwstr(key_pwstr);
-        let val = take_pwstr(val_pwstr);
-
-        match (
-            http::header::HeaderName::try_from(key.as_str()),
-            http::header::HeaderValue::try_from(val.as_str()),
-        ) {
-            (Ok(name), Ok(value)) => {
-                out.append(name, value);
-            }
-            (Err(e), _) => {
-                debug!(target: "hook", "[hook][win] dropping invalid header name {}: {}", key, e);
-            }
-            (_, Err(e)) => {
-                debug!(target: "hook", "[hook][win] dropping invalid header value for {}: {}", key, e);
-            }
-        }
-
-        iter.MoveNext(&mut has_current)
-            .map_err(|e| format!("MoveNext: {e}"))?;
-    }
-
-    Ok(out)
-}
-
-/// Translate the policy decision into a WebView2 response. Always called on
-/// the UI thread (via `run_on_main_thread`).
-fn apply_decision_on_ui_thread(handles: HandlerHandles, url: &str, decision: Decision) {
-    let HandlerHandles {
         args,
-        deferral,
-        environment,
-    } = handles;
+    });
+    let cache = app.state::<Cache>().inner().clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let answer = request.find(&cache).map(|file| request.answer(file));
+        // SAFETY: the closure runs on the UI thread.
+        let dispatched = app.run_on_main_thread(move || unsafe { waiting.get().finish(answer) });
+        if let Err(e) = dispatched {
+            // Pouch is quitting, and the web view with it.
+            debug!(target: "hook", "a request stays unanswered: {e}");
+        }
+    });
+    Ok(())
+}
 
-    let outcome = match decision {
-        Decision::Respond {
-            body,
-            content_type,
-            extra_headers,
-        } => unsafe {
-            build_and_set_response(
-                &args,
-                &environment,
-                &body,
-                content_type.as_deref(),
-                &extra_headers,
-            )
+/// Save a copy of what the site sent.
+unsafe fn on_response(
+    args: &ICoreWebView2WebResourceResponseReceivedEventArgs,
+    app: &AppHandle,
+) -> Result<()> {
+    let sent = args.Request()?;
+    let Some(request) = read_request(&sent)? else {
+        return Ok(());
+    };
+    let response = args.Response()?;
+    let mut status = 0;
+    response.StatusCode(&mut status)?;
+    let Some(status) = u16::try_from(status)
+        .ok()
+        .and_then(|status| StatusCode::from_u16(status).ok())
+    else {
+        return Ok(());
+    };
+    let headers = read_headers(&response.Headers()?.GetIterator()?)?;
+    if status == StatusCode::OK && policy::single_use(&headers).is_none() {
+        forget_loaded_files(app);
+    }
+    let metadata = match request.keep(status, &headers) {
+        Ok(metadata) => metadata,
+        Err(reason) => {
+            debug!(target: "hook", "not saved ({reason}): {}", read_url(&sent)?);
+            return Ok(());
+        }
+    };
+
+    let cache = app.state::<Cache>().inner().clone();
+    let read = WebResourceResponseViewGetContentCompletedHandler::create(Box::new(
+        move |result, content| {
+            // Nothing to read: the transfer broke off, the page belongs to a
+            // frame from another site, or it is larger than the 123 MB that
+            // WebView2 hands out.
+            let Some(content) = content.filter(|_| result.is_ok()) else {
+                debug!(target: "hook", "not saved (no content, {result:?}): {}", metadata.original_url);
+                return Ok(());
+            };
+            let body = read_all(&content)?;
+            tauri::async_runtime::spawn_blocking(move || request.save(&cache, &body, metadata));
+            Ok(())
         },
-        Decision::Bypass => {
-            // Policy already logged the BYPASS reason; surface a generic 502
-            // so the webview shows a network error and we don't pretend to
-            // have served real content.
-            unsafe { build_and_set_error(&args, &environment, "policy bypass") }
+    ));
+    response.GetContent(&read)
+}
+
+/// Make the web views ask again for files that their pages have loaded.
+///
+/// They keep those in memory and use them again after a reload, without asking
+/// Pouch, so an edit would not show. Nothing empties only that memory. It
+/// happens as a side effect of clearing the disk cache, and with a period from
+/// which there is nothing to clear, that is the only effect.
+fn forget_loaded_files(app: &AppHandle) {
+    /// Pages load many files at once. One time per second is enough, as nobody
+    /// edits and reloads faster than that.
+    static SCHEDULED: AtomicBool = AtomicBool::new(false);
+    if SCHEDULED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        SCHEDULED.store(false, Ordering::Relaxed);
+        // All windows share their memory cache, so any of them will do.
+        let Some(window) = app.webview_windows().into_values().next() else {
+            return;
+        };
+        // SAFETY: Tauri runs the closure on the UI thread, with the window's
+        // live web view.
+        let dispatched = window.with_webview(|webview| unsafe {
+            empty_memory_cache(&webview)
+                .unwrap_or_else(|e| warn!(target: "hook", "edits may show only later: {e}"));
+        });
+        if let Err(e) = dispatched {
+            debug!(target: "hook", "the window is gone: {e}");
         }
-    };
-    if let Err(e) = outcome {
-        warn!(target: "hook", "[hook][win] failed to set response url={} err={}", url, e);
-    }
-
-    if let Err(e) = unsafe { deferral.Complete() } {
-        warn!(target: "hook", "[hook][win] deferral.Complete() failed url={} err={}", url, e);
-    }
+    });
 }
 
-/// Construct an `ICoreWebView2WebResourceResponse` carrying `body`,
-/// `content_type`, and the curated upstream `extra_headers` (already
-/// filtered through policy's hop-by-hop blacklist). Then `args.SetResponse(...)`.
-///
-/// `CreateWebResourceResponse` accepts headers as a single `\r\n`-separated
-/// `"Name: Value"` block. WebView2 documentation explicitly says repeating
-/// the same header name yields a multi-value header, which is exactly what
-/// we need for `Set-Cookie` (one line per cookie).
-unsafe fn build_and_set_response(
-    args: &ICoreWebView2WebResourceRequestedEventArgs,
-    environment: &ICoreWebView2Environment,
-    body: &[u8],
-    content_type: Option<&str>,
-    extra_headers: &[(String, String)],
-) -> windows::core::Result<()> {
-    let mut headers_map = String::new();
-    if let Some(ct) = content_type {
-        headers_map.push_str("Content-Type: ");
-        headers_map.push_str(ct);
-        headers_map.push_str("\r\n");
-    }
-    for (name, value) in extra_headers {
-        // Skip anything containing CR/LF in the value to avoid header
-        // injection (defense-in-depth; reqwest's HeaderValue already
-        // forbids CR/LF, but `String` here doesn't enforce it).
-        if value.contains('\r') || value.contains('\n') {
-            continue;
-        }
-        headers_map.push_str(name);
-        headers_map.push_str(": ");
-        headers_map.push_str(value);
-        headers_map.push_str("\r\n");
-    }
-    headers_map.push_str("Content-Length: ");
-    headers_map.push_str(&body.len().to_string());
-    let headers_hstr = HSTRING::from(headers_map);
-
-    let stream = if body.is_empty() {
-        None
-    } else {
-        // SHCreateMemStream copies the buffer internally, so `body` doesn't
-        // need to outlive the call. Returns None on allocation failure.
-        SHCreateMemStream(Some(body))
-    };
-
-    let status_phrase = HSTRING::from("OK");
-    let response: ICoreWebView2WebResourceResponse = environment.CreateWebResourceResponse(
-        stream.as_ref(),
-        200,
-        &status_phrase,
-        &headers_hstr,
-    )?;
-
-    args.SetResponse(&response)
+unsafe fn empty_memory_cache(webview: &PlatformWebview) -> Result<()> {
+    let core = webview.controller().CoreWebView2()?;
+    let profile: ICoreWebView2Profile2 = core.cast::<ICoreWebView2_13>()?.Profile()?.cast()?;
+    let (start, end) = (1.0, 2.0); // seconds since 1970
+    profile.ClearBrowsingDataInTimeRange(
+        COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+        start,
+        end,
+        &ClearBrowsingDataCompletedHandler::create(Box::new(|result| result)),
+    )
 }
 
-/// Construct an error response (no body, 502 Bad Gateway) and set it. Used
-/// for policy `Bypass` outcomes where we accepted the request but couldn't
-/// produce useful content.
-unsafe fn build_and_set_error(
-    args: &ICoreWebView2WebResourceRequestedEventArgs,
-    environment: &ICoreWebView2Environment,
-    reason: &str,
-) -> windows::core::Result<()> {
-    let status_phrase = HSTRING::from("Bad Gateway");
-    let headers = HSTRING::from(format!("X-Hook-Bypass-Reason: {reason}"));
-    let response = environment.CreateWebResourceResponse(None, 502, &status_phrase, &headers)?;
-    args.SetResponse(&response)
-}
-
-/// Returns true if `host` (already lower-cased) refers to the local machine.
-/// Filtered out at the platform layer before policy is consulted, so policy
-/// itself never sees these requests.
-fn is_local_host(host: &str) -> bool {
-    if host.is_empty() {
-        return true;
-    }
-    matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "::1") || host.ends_with(".localhost")
-}
-
-// =====================================================================
-// Cross-thread COM handle bundle
-// =====================================================================
-
-/// Bundle of COM handles passed from the UI thread → tokio worker → back to
-/// the UI thread (via `run_on_main_thread`).
-///
-/// The COM handles themselves are not used off the UI thread — the tokio
-/// worker only owns the bundle for storage purposes and never invokes any
-/// method on it. Every actual COM call (`SetResponse`, `Complete`) happens
-/// inside the `run_on_main_thread` closure that runs on the originating UI
-/// thread.
-///
-/// Justification for `unsafe impl Send`:
-///   1. We never read/write Tauri-owned COM apartment state off the UI thread.
-///   2. wry's protocol handler uses the same pattern (raw pointer through
-///      PostMessage); ours just leans on `run_on_main_thread`'s typed
-///      requirement instead.
-///   3. The handles' refcount manipulation that does happen on Drop in the
-///      worker thread (if `run_on_main_thread` fails and we drop on the
-///      tokio thread) is `Release`, which is documented to be apartment-
-///      neutral for free-threaded marshallable interfaces — and even for
-///      non-marshallable ones it's the same pattern wry relies on.
-struct HandlerHandles {
+/// A request that WebView2 holds back until [`Self::finish`].
+struct WaitingRequest {
     args: ICoreWebView2WebResourceRequestedEventArgs,
     deferral: ICoreWebView2Deferral,
     environment: ICoreWebView2Environment,
 }
 
-unsafe impl Send for HandlerHandles {}
-
-#[cfg(test)]
-mod tests {
-    use super::is_local_host;
-
-    #[test]
-    fn localhost_is_local() {
-        assert!(is_local_host("localhost"));
+impl WaitingRequest {
+    unsafe fn finish(self, answer: Option<Response<Vec<u8>>>) {
+        let result = match answer {
+            Some(answer) => self.respond(answer),
+            None => self.ask_the_site(),
+        };
+        // Whatever goes wrong here, the web view then loads the address itself.
+        if let Err(e) = result.and_then(|()| self.deferral.Complete()) {
+            warn!(target: "hook", "a request was not answered: {e}");
+            let _ = self.deferral.Complete();
+        }
     }
 
-    #[test]
-    fn loopback_v4_is_local() {
-        assert!(is_local_host("127.0.0.1"));
-        assert!(is_local_host("0.0.0.0"));
+    unsafe fn respond(&self, answer: Response<Vec<u8>>) -> Result<()> {
+        let headers = answer
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| Some(format!("{name}: {}", value.to_str().ok()?)))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        // The stream copies the body. Its length has 32 bits.
+        let body = answer.body();
+        let content = u32::try_from(body.len())
+            .ok()
+            .filter(|length| *length > 0)
+            .and_then(|_| SHCreateMemStream(Some(body)));
+        let response = self.environment.CreateWebResourceResponse(
+            content.as_ref(),
+            answer.status().as_u16().into(),
+            &HSTRING::from(answer.status().canonical_reason().unwrap_or_default()),
+            &HSTRING::from(headers),
+        )?;
+        self.args.SetResponse(&response)
     }
 
-    #[test]
-    fn loopback_v6_is_local() {
-        assert!(is_local_host("::1"));
+    /// The browser cache may still hold a version from before the user deleted
+    /// the file. This has the browser check with the site first, as it does for
+    /// a page that is reloaded.
+    unsafe fn ask_the_site(&self) -> Result<()> {
+        let headers = self.args.Request()?.Headers()?;
+        let mut decided = BOOL::default();
+        headers.Contains(w!("Cache-Control"), &mut decided)?;
+        if !decided.as_bool() {
+            headers.SetHeader(w!("Cache-Control"), w!("max-age=0"))?;
+        }
+        Ok(())
     }
+}
 
-    #[test]
-    fn dot_localhost_subdomain_is_local() {
-        assert!(is_local_host("foo.localhost"));
-        assert!(is_local_host("app.dev.localhost"));
+/// A WebView2 object on its way through other threads.
+struct UiThreadOnly<T>(T);
+
+// SAFETY: other threads only pass it on. It is used and released on the UI
+// thread, unless the event loop is gone and with it the web view.
+unsafe impl<T> Send for UiThreadOnly<T> {}
+
+impl<T> UiThreadOnly<T> {
+    /// Only on the UI thread. (A closure that used the field directly would
+    /// take the field and leave this wrapper behind.)
+    unsafe fn get(self) -> T {
+        self.0
     }
+}
 
-    #[test]
-    fn empty_host_is_local() {
-        assert!(is_local_host(""));
+/// The request, if Pouch has a say in it.
+unsafe fn read_request(
+    request: &ICoreWebView2WebResourceRequest,
+) -> Result<Option<policy::Request>> {
+    let mut method = PWSTR::null();
+    request.Method(&mut method)?;
+    let method = take_pwstr(method);
+    if method != "GET" {
+        return Ok(None);
     }
+    let headers = read_headers(&request.Headers()?.GetIterator()?)?;
+    Ok(policy::Request::new(
+        &Method::GET,
+        &read_url(request)?,
+        &headers,
+    ))
+}
 
-    #[test]
-    fn remote_host_is_not_local() {
-        assert!(!is_local_host("example.com"));
-        assert!(!is_local_host("www.leelib.com"));
-        assert!(!is_local_host("localhost.example.com"));
+unsafe fn read_url(request: &ICoreWebView2WebResourceRequest) -> Result<String> {
+    let mut url = PWSTR::null();
+    request.Uri(&mut url)?;
+    Ok(take_pwstr(url))
+}
+
+unsafe fn read_headers(lines: &ICoreWebView2HttpHeadersCollectionIterator) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    let mut more = BOOL::default();
+    lines.HasCurrentHeader(&mut more)?;
+    while more.as_bool() {
+        let (mut name, mut value) = (PWSTR::null(), PWSTR::null());
+        lines.GetCurrentHeader(&mut name, &mut value)?;
+        let (name, value) = (take_pwstr(name), take_pwstr(value));
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            headers.append(name, value);
+        }
+        lines.MoveNext(&mut more)?;
+    }
+    Ok(headers)
+}
+
+unsafe fn read_all(content: &IStream) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut chunk = vec![0; 256 * 1024];
+    loop {
+        let mut read = 0;
+        content
+            .Read(
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                Some(&mut read),
+            )
+            .ok()?;
+        if read == 0 {
+            return Ok(body);
+        }
+        body.extend_from_slice(&chunk[..read as usize]);
     }
 }

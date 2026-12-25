@@ -19,7 +19,6 @@ pub mod dialog;
 mod downloads;
 mod geometry;
 pub mod hook;
-pub mod http_fetcher;
 pub mod inject;
 pub mod migrate;
 #[cfg(target_os = "macos")]
@@ -608,8 +607,8 @@ fn is_app_target_directive(value: &str) -> bool {
 
 /// Install a process-wide panic hook that funnels panics through `tracing`
 /// (target `hook`, level `error`) so panics on background threads —
-/// `mitm-tokio` workers (macOS) / `hook-tokio` workers (Windows), Tauri
-/// event listeners, the WebView2 `WebResourceRequested` handler — surface
+/// the proxy's workers on macOS, the threads that read and write files, Tauri
+/// event listeners, the WebView2 handlers — surface
 /// in the standard log stream instead of being silently swallowed when the
 /// default hook's stderr message races with the close path. Keeps the
 /// panic location/payload but does **not** abort: matches the default

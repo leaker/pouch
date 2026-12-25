@@ -1,601 +1,772 @@
-//! Request policy used **only** by the Windows WebView2
-//! `WebResourceRequested` interceptor: decides whether a single intercepted
-//! request should be served from the local cache, fetched from upstream and
-//! cached, fetched without caching (ignore-list), or surfaced as a network
-//! error to the webview.
+//! The rules for what Pouch answers from `overrides/` and what it saves there.
+//! Both interceptors follow them: the proxy on macOS (`crate::mitm::handler`)
+//! and the handler in the web view on Windows (`crate::hook::platform`).
 //!
-//! The macOS path runs on the hudsucker MITM proxy (see
-//! [`crate::mitm::handler`]) and consults [`crate::cache_store`] /
-//! [`crate::hook::ignore_filter`] directly, bypassing this module entirely.
-//!
-//! # Why only two decision variants
-//!
-//! WebView2's `WebResourceRequested` deferral has a strict completion
-//! contract: once we've called `Deferral.Complete()` for an event we accepted
-//! a filter on, the runtime requires us to have produced a response —
-//! falling through to the default loader mid-event is not supported. The
-//! policy layer encodes this by always returning either a complete response
-//! (`Respond`) or a "give up, surface the error" outcome (`Bypass`).
-//! Ignore-list matches and cache misses both end up as `Respond`; only an
-//! unrecoverable upstream failure (timeout, network error, non-2xx, body
-//! read error, missing host) becomes `Bypass`, which the platform layer
-//! turns into a `502 Bad Gateway` so the webview shows a network error.
-//!
-//! Method gating (only GET is cacheable) lives in the platform layer — non-GET
-//! requests must short-circuit before reaching here.
+//! A file that the user made or changed always answers. An untouched copy is
+//! only a cache: it steps back when the page wants live data, or when the site
+//! may have answered this request differently.
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::ops::Range;
 
-use tracing::{debug, info, trace, warn};
+use http::header::{self, AsHeaderName, HeaderMap, HeaderName, HeaderValue};
+use http::{Method, Response, StatusCode};
+use tracing::{debug, info, warn};
+use url::{Host, Url};
 
-use crate::cache_store::{self, Cache, CacheKey, CachePolicy, Metadata, WriteOutcome};
+use crate::cache_store::{self, Cache, CacheKey, Metadata, Stored, WriteOutcome};
 use crate::hook::ignore_filter;
-use crate::hook::protocol_bypass;
-use crate::http_fetcher;
 
-/// Maximum time we wait for an upstream GET before falling back to bypass.
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest body that is saved.
+pub const MAX_BODY: u64 = 512 * 1024 * 1024;
 
-/// The outcome of evaluating a single intercepted GET request.
-#[derive(Debug)]
-pub enum Decision {
-    /// The platform layer should reply with `body`, `content_type` (if any),
-    /// and a curated `extra_headers` list to forward verbatim. Covers cache
-    /// hits, cache misses (after a successful fetch + write), and ignore-list
-    /// URLs (after a successful fetch with no write).
-    ///
-    /// `extra_headers` carries upstream response headers minus the hop-by-hop
-    /// blacklist (see [`forward_response_headers`]). Multi-value headers like
-    /// `Set-Cookie` appear as multiple entries with the same name. The
-    /// platform layer is responsible for translating this list into its
-    /// native response object (`NSHTTPURLResponse` headerFields dict on
-    /// macOS, the `\r\n`-joined HSTRING accepted by
-    /// `CreateWebResourceResponse` on Windows).
-    Respond {
-        body: Vec<u8>,
-        content_type: Option<String>,
-        extra_headers: Vec<(String, String)>,
-    },
-    /// Could not produce a useful response (upstream error, non-2xx, timeout,
-    /// body read error, missing host on the URL). The platform layer should
-    /// surface a network error to the webview — policy is not in the business
-    /// of synthesising 5xx responses.
-    Bypass,
-}
-
-/// Hop-by-hop and reqwest-already-handled response headers that MUST NOT be
-/// forwarded to the webview. Matched case-insensitively.
-///
-/// - **Hop-by-hop** (HTTP/1.1 RFC 7230 §6.1): meaningful only between the
-///   reqwest client and the upstream server, never to be repeated to the
-///   webview.
-/// - `Content-Length`: the platform layer (NSHTTPURLResponse / WebView2)
-///   computes this from the body it receives. Forwarding the upstream value
-///   would mismatch when reqwest auto-decompresses the body.
-/// - `Content-Encoding`: reqwest's gzip/brotli/deflate features
-///   auto-decompress the body before we see it, so the bytes we hand back
-///   are plain text — keeping the upstream encoding header would tell the
-///   webview to decompress a second time and corrupt the response.
-const FORWARD_HEADER_BLACKLIST: &[&str] = &[
+/// Response headers that describe a single transfer instead of the file, or
+/// that must not take effect a second time. The content type has its own field.
+const NOT_SAVED: &[&str] = &[
+    "age",
+    "clear-site-data",
     "connection",
-    "keep-alive",
-    "transfer-encoding",
-    "te",
-    "upgrade",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "trailer",
-    "content-length",
     "content-encoding",
+    "content-length",
+    "content-type",
+    "date",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-connection",
+    "set-cookie",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
 ];
 
-/// Headers that pass `forward_response_headers` (so they reach the webview on
-/// the MISS response) but are deliberately **not** persisted in the sidecar
-/// for HIT replay.
-///
-/// - `Set-Cookie`: replaying a stale `Set-Cookie` from disk would overwrite a
-///   live session cookie the webview / reqwest jar may have rotated since.
-///   Cookie correctness on cache HIT is "use whatever the webview already
-///   has"; we never re-emit the captured value.
-const SIDECAR_HEADER_BLACKLIST: &[&str] = &["set-cookie"];
+/// Response headers that the sidecar shows, but that do not go out with the
+/// file. The user may change the file at any time, so the web view has to ask
+/// again each time, and what the site said about its own version is void.
+const NOT_REPLAYED: &[&str] = &[
+    "accept-ranges",
+    "cache-control",
+    "content-range",
+    "etag",
+    "expires",
+    "last-modified",
+    "pragma",
+];
 
-/// Filter `extras` (the post-`forward_response_headers` list) for sidecar
-/// persistence. Returns the headers that are safe to replay on cache HIT.
-/// Matching is case-insensitive (HTTP header names are case-insensitive per
-/// RFC 7230 §3.2).
-fn headers_for_sidecar(extras: &[(String, String)]) -> Vec<(String, String)> {
-    extras
-        .iter()
-        .filter(|(name, _)| {
-            let lower = name.to_ascii_lowercase();
-            !SIDECAR_HEADER_BLACKLIST.contains(&lower.as_str())
+/// A request that Pouch has a say in.
+#[derive(Debug, Clone)]
+pub struct Request {
+    key: CacheKey,
+    headers: HeaderMap,
+}
+
+impl Request {
+    /// `None` means hands off, for the request and for its response: it is not
+    /// a GET, opens a WebSocket, stays on this computer, or the user listed its
+    /// address in `ignore_urls`.
+    pub fn new(method: &Method, url: &str, headers: &HeaderMap) -> Option<Self> {
+        if method != Method::GET
+            || headers.contains_key(header::UPGRADE)
+            || headers.contains_key(header::SEC_WEBSOCKET_KEY)
+        {
+            return None;
+        }
+        let key = CacheKey::from_url(url)
+            .inspect_err(|e| debug!(target: "hook", "left alone ({e}): {url}"))
+            .ok()?;
+        if is_this_computer(key.url()) || ignore_filter::is_ignored(key.url().as_str()) {
+            return None;
+        }
+        Some(Self {
+            key,
+            headers: headers.clone(),
         })
-        .cloned()
-        .collect()
-}
-
-/// Extract the headers we want to forward from a reqwest response. The
-/// upstream `Content-Type` is returned separately (for the platform layer to
-/// stamp into its first-class response slot); everything else minus the
-/// blacklist becomes `extra_headers`. Multi-value headers (notably
-/// `Set-Cookie`) emit one entry per value so platform layers can decide
-/// whether to join with `\r\n` (Windows) or special-case at delivery time
-/// (macOS NSHTTPURLResponse).
-fn forward_response_headers(headers: &http::HeaderMap) -> (Option<String>, Vec<(String, String)>) {
-    let content_type = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
-    let mut out = Vec::with_capacity(headers.len());
-    for (name, value) in headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if lower == "content-type" {
-            // Captured separately above.
-            continue;
-        }
-        if FORWARD_HEADER_BLACKLIST.contains(&lower.as_str()) {
-            continue;
-        }
-        let Ok(value_str) = value.to_str() else {
-            // Non-ASCII header values can't round-trip through any of the
-            // platform header APIs we have; drop with no log spam.
-            continue;
-        };
-        out.push((name.as_str().to_string(), value_str.to_string()));
     }
 
-    // [CORS-DEBUG] Show what survived the blacklist. If
-    // Access-Control-Allow-Origin was present in the upstream response but
-    // is missing from this list, the blacklist is the culprit (H2). If it
-    // was already absent upstream (see http_fetcher's
-    // upstream_response_headers log), this is a no-op for diagnosis.
-    //
-    // Grep:
-    //   forwarded_headers count=
-    //   forwarded_acao=
-    let forwarded_acao = out
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("access-control-allow-origin"))
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("<absent>");
-    trace!(
-        target: "hook",
-        "forwarded_headers count={} content_type={:?} forwarded_acao={}",
-        out.len(),
-        content_type,
-        forwarded_acao
-    );
-    for (name, value) in &out {
-        trace!(
+    /// The file that answers this request, if there is one. Blocks.
+    pub fn find(&self, cache: &Cache) -> Option<Stored> {
+        let stored = cache.read(&self.key)?;
+        let answers = stored.edited || self.fits(&stored.metadata);
+        debug!(
             target: "hook",
-            "  forwarded_header {}={}",
-            name, value
+            "{} {} ({} bytes, {})",
+            if answers { "answered from" } else { "not answered from" },
+            self.key,
+            stored.body.len(),
+            if stored.edited { "edited" } else { "untouched" }
         );
-    }
-    (content_type, out)
-}
-
-/// Evaluate an intercepted GET request and decide how to serve it.
-///
-/// `request_headers` are forwarded to the upstream request on cache miss /
-/// ignore-list passthrough (e.g. `Range`, `Accept-Language`, `Accept-Encoding`).
-/// Callers should NOT pass cookie / auth headers from the webview here —
-/// the cookie jar is owned by the WebView2 runtime and replaying its
-/// cookies through reqwest could leak a session cookie cross-origin.
-pub async fn evaluate(cache: &Cache, url: &str, request_headers: &http::HeaderMap) -> Decision {
-    // 1. Ignore-list: do not consult the cache, do not write the cache, but
-    //    still fetch the response upstream so the platform layer can serve it
-    //    (WebView2 deferral semantics: once we've called Deferral.complete(),
-    //    we must produce a response.)
-    if ignore_filter::is_ignored(url) {
-        info!(target: "hook", "PASSTHROUGH reason=ignore url={}", url);
-        return fetch_only(url, request_headers).await;
+        answers.then_some(stored)
     }
 
-    // 2. Derive a cache key. URLs without a host (file://, data:, etc.) bypass.
-    let cache_key = match CacheKey::from_url(url) {
-        Ok(k) => k,
-        Err(e) => {
-            warn!(target: "hook", "BYPASS reason=cache_key_error url={} err={}", url, e);
-            return Decision::Bypass;
-        }
-    };
-
-    // 3. Cache lookup.
-    let (reader, key) = (cache.clone(), cache_key.clone());
-    let stored = tokio::task::spawn_blocking(move || reader.read(&key)).await;
-    if let Some(stored) = stored.ok().flatten() {
-        let (body, meta) = (stored.body, stored.metadata);
-        info!(target: "hook", "HIT key={} bytes={}", cache_key, body.len());
-        // [CORS-DEBUG] On HIT we now replay the upstream `forwarded_headers`
-        // that were captured into the sidecar at MISS write time (CORS,
-        // Cache-Control, X-Frame-Options, CSP, Vary, etc.). `Set-Cookie`
-        // and the hop-by-hop blacklist were stripped before persistence
-        // (see `headers_for_sidecar` + `FORWARD_HEADER_BLACKLIST`).
-        //
-        // The probe below logs whether ACAO is being replayed for this
-        // particular HIT — if `acao_probe=<absent>`, the cached sidecar was
-        // either written before this fix landed (clear overrides/ to
-        // refresh) or the upstream genuinely never sent ACAO.
-        //
-        // Grep: HIT_replay_headers acao_probe=
-        let acao_probe = meta
-            .forwarded_headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case("access-control-allow-origin"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("<absent>");
-        trace!(
-            target: "hook",
-            "HIT_replay_headers url={} key={} content_type={:?} replay_count={} acao_probe={}",
-            url,
-            cache_key,
-            meta.content_type,
-            meta.forwarded_headers.len(),
-            acao_probe
-        );
-        return Decision::Respond {
-            body,
-            content_type: meta.content_type,
-            extra_headers: meta.forwarded_headers,
-        };
+    /// Whether an untouched copy is as good as the answer of the site.
+    fn fits(&self, copy: &Metadata) -> bool {
+        !self.wants_live_data()
+            && self.unwelcome_origin(copy).is_none()
+            && copy
+                .vary
+                .iter()
+                .all(|(name, checksum)| header_checksum(&self.headers, name) == *checksum)
     }
 
-    // 4. Cache miss — fetch upstream and write through.
-    debug!(target: "hook", "MISS key={} fetching upstream", cache_key);
-    fetch_and_cache(cache, url, &cache_key, request_headers).await
-}
-
-/// Fetch a URL upstream without consulting or writing the cache.
-///
-/// Used for ignore-list URLs: we still need a body to hand back to the
-/// platform layer (see `Decision` docs), but we never persist it.
-async fn fetch_only(url: &str, request_headers: &http::HeaderMap) -> Decision {
-    let response = match run_fetch(url, request_headers).await {
-        Some(r) => r,
-        None => return Decision::Bypass,
-    };
-
-    if let Some(reason) =
-        protocol_bypass::response_bypass_reason(response.status(), response.headers())
-    {
-        warn!(
-            target: "hook",
-            "BYPASS reason=protocol_{} url={} status={} (skip cache, skip body read)",
-            reason.as_str(),
-            url,
-            response.status()
-        );
-        return Decision::Bypass;
+    fn wants_live_data(&self) -> bool {
+        has_directive(&self.headers, "no-cache")
+            || has_directive(&self.headers, "no-store")
+            || tokens(&self.headers, header::PRAGMA).any(|token| token == "no-cache")
+            || tokens(&self.headers, header::ACCEPT)
+                .any(|accepted| without_parameters(&accepted) == "text/event-stream")
+            || self.headers.contains_key(header::AUTHORIZATION)
     }
 
-    let (content_type, extra_headers) = forward_response_headers(response.headers());
-
-    let body_bytes = match response.bytes().await {
-        Ok(b) => b.to_vec(),
-        Err(e) => {
-            warn!(target: "hook", "BYPASS reason=body_read_error url={} err={}", url, e);
-            return Decision::Bypass;
-        }
-    };
-
-    Decision::Respond {
-        body: body_bytes,
-        content_type,
-        extra_headers,
-    }
-}
-
-/// Fetch a URL upstream and write it through to the cache before returning.
-async fn fetch_and_cache(
-    cache: &Cache,
-    url: &str,
-    cache_key: &CacheKey,
-    request_headers: &http::HeaderMap,
-) -> Decision {
-    let response = match run_fetch(url, request_headers).await {
-        Some(r) => r,
-        None => return Decision::Bypass,
-    };
-
-    if let Some(reason) =
-        protocol_bypass::response_bypass_reason(response.status(), response.headers())
-    {
-        warn!(
-            target: "hook",
-            "BYPASS reason=protocol_{} url={} status={} (skip cache, skip body read)",
-            reason.as_str(),
-            url,
-            response.status()
-        );
-        return Decision::Bypass;
+    /// The site of the page that asks, if the headers saved with the file keep
+    /// that site out. The web view only names it for requests that follow CORS.
+    fn unwelcome_origin(&self, saved: &Metadata) -> Option<&HeaderValue> {
+        let origin = self.headers.get(header::ORIGIN)?;
+        let welcome = saved
+            .header("access-control-allow-origin")
+            .is_some_and(|allowed| allowed == "*" || origin == allowed)
+            || origin == self.key.url().origin().ascii_serialization().as_str();
+        (!welcome).then_some(origin)
     }
 
-    // Snapshot the response headers we care about before consuming the body.
-    let headers = response.headers().clone();
-    let (content_type, extra_headers) = forward_response_headers(&headers);
-    let etag = headers
-        .get(http::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let last_modified = headers
-        .get(http::header::LAST_MODIFIED)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let cache_control = headers
-        .get(http::header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok());
-    let cache_policy = cache_store::should_cache(cache_control);
-
-    let body_bytes = match response.bytes().await {
-        Ok(b) => b.to_vec(),
-        Err(e) => {
-            warn!(target: "hook", "BYPASS reason=body_read_error url={} err={}", url, e);
-            return Decision::Bypass;
-        }
-    };
-
-    // Write through unless the upstream Cache-Control says otherwise. A
-    // skipped write still serves the freshly-fetched body to the webview —
-    // we just don't persist it. Persistence failures (after we decided to
-    // store) are logged but not fatal.
-    //
-    // `extra_headers` is what we forwarded to the webview on this MISS;
-    // `headers_for_sidecar` strips entries we never want to replay on a
-    // future HIT (currently just `Set-Cookie`). The remaining list goes
-    // into the sidecar so HIT responses carry the same CORS / CSP / Vary /
-    // Cache-Control surface as the original MISS.
-    match cache_policy {
-        CachePolicy::Skip { reason } => {
-            info!(
-                target: "hook",
-                "MISS key={} bytes={} ct={:?} skip_write=cache-control:{}",
-                cache_key,
-                body_bytes.len(),
-                content_type,
-                reason
-            );
-        }
-        CachePolicy::Store => {
-            if body_bytes.is_empty() {
-                debug!(
-                    target: "hook",
-                    "MISS key={} bytes=0 ct={:?} cache_decision=skip:empty_body",
-                    cache_key,
-                    content_type
-                );
-            } else {
-                let forwarded_for_sidecar = headers_for_sidecar(&extra_headers);
-                let meta = Metadata {
-                    original_url: url.to_string(),
-                    content_type: content_type.clone(),
-                    etag,
-                    last_modified,
-                    saved_at: cache_store::timestamp(),
-                    forwarded_headers: forwarded_for_sidecar,
-                    ..Metadata::default()
-                };
-                let (cache, key, body) = (cache.clone(), cache_key.clone(), body_bytes.clone());
-                let outcome = tokio::task::spawn_blocking(move || cache.write(&key, &body, meta))
-                    .await
-                    .map_err(std::io::Error::other)
-                    .flatten();
-                match outcome {
-                    Err(e) => warn!(
-                        target: "hook",
-                        "MISS write_failed key={} err={} (serving fresh response anyway)",
-                        cache_key, e
-                    ),
-                    Ok(WriteOutcome::KeptExisting) => debug!(
-                        target: "hook",
-                        "MISS key={} kept existing file",
-                        cache_key
-                    ),
-                    Ok(WriteOutcome::Stored) => info!(
-                        target: "hook",
-                        "MISS key={} bytes={} ct={:?}",
-                        cache_key,
-                        body_bytes.len(),
-                        content_type
-                    ),
-                }
+    /// The response for a file that [`Self::find`] returned.
+    pub fn answer(&self, stored: Stored) -> Response<Vec<u8>> {
+        let mut headers = HeaderMap::new();
+        for (name, value) in &stored.metadata.forwarded_headers {
+            let name = name.to_ascii_lowercase();
+            if NOT_SAVED.contains(&name.as_str()) || NOT_REPLAYED.contains(&name.as_str()) {
+                continue;
+            }
+            if let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                headers.append(name, value);
             }
         }
+        let content_type = stored.metadata.content_type.as_deref();
+        if let Some(value) = content_type.and_then(|value| HeaderValue::from_str(value).ok()) {
+            headers.insert(header::CONTENT_TYPE, value);
+        }
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+
+        // Sites often name the one page that asked, so an edited font or script
+        // would fail on the next page. Documents and data stay closed: they may
+        // be private, and any site could ask for them. Users can open a file of
+        // their own with this header in its sidecar.
+        if let Some(origin) = self
+            .unwelcome_origin(&stored.metadata)
+            .filter(|_| content_type.is_some_and(is_building_block))
+        {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+        }
+
+        let mut body = stored.body;
+        let length = body.len();
+        let (status, content_range) = match requested_range(&self.headers, length) {
+            Ok(None) => (StatusCode::OK, None),
+            Ok(Some(range)) => {
+                body.truncate(range.end);
+                body.drain(..range.start);
+                let sent = format!("bytes {}-{}/{length}", range.start, range.end - 1);
+                (StatusCode::PARTIAL_CONTENT, Some(sent))
+            }
+            Err(Unsatisfiable) => {
+                body.clear();
+                let available = format!("bytes */{length}");
+                (StatusCode::RANGE_NOT_SATISFIABLE, Some(available))
+            }
+        };
+        if let Some(value) = content_range.and_then(|text| HeaderValue::try_from(text).ok()) {
+            headers.insert(header::CONTENT_RANGE, value);
+        }
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+
+        let mut response = Response::new(body);
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
     }
 
-    Decision::Respond {
-        body: body_bytes,
-        content_type,
-        extra_headers,
+    /// Whether the site's response is saved: either what to write next to its
+    /// body, or the reason why not.
+    ///
+    /// Some of what is saved hardly ever answers a request untouched, such as
+    /// pages that depend on cookies. Those copies are there to be edited.
+    pub fn keep(&self, status: StatusCode, headers: &HeaderMap) -> Result<Metadata, &'static str> {
+        if status != StatusCode::OK {
+            return Err("status");
+        }
+        if let Some(reason) = single_use(headers) {
+            return Err(reason);
+        }
+        if has_directive(headers, "private") {
+            return Err("private");
+        }
+        if has_directive(&self.headers, "no-store") {
+            return Err("no-store in the request");
+        }
+        let text = |name: HeaderName| Some(headers.get(name)?.to_str().ok()?.to_string());
+        let content_type = text(header::CONTENT_TYPE);
+        if content_type.as_deref().is_some_and(is_endless) {
+            return Err("stream");
+        }
+        if is_download(headers) {
+            return Err("download");
+        }
+        if text(header::CONTENT_LENGTH)
+            .and_then(|length| length.parse::<u64>().ok())
+            .is_some_and(|length| length > MAX_BODY)
+        {
+            return Err("size");
+        }
+
+        Ok(Metadata {
+            original_url: self.key.url().to_string(),
+            content_type,
+            etag: text(header::ETAG),
+            last_modified: text(header::LAST_MODIFIED),
+            saved_at: cache_store::timestamp(),
+            forwarded_headers: headers
+                .iter()
+                .filter(|(name, _)| !NOT_SAVED.contains(&name.as_str()))
+                .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.into())))
+                .collect(),
+            vary: self.varying(headers),
+            crc32: None,
+        })
+    }
+
+    /// Checksums of the request headers that this response depends on.
+    fn varying(&self, response: &HeaderMap) -> BTreeMap<String, Option<u32>> {
+        let signed_in = self.headers.contains_key(header::AUTHORIZATION);
+        // A page that comes with a cookie often holds a token that only works
+        // together with it, and the cookie is not saved. Load balancers send
+        // cookies with everything, so this does not count for building blocks.
+        let for_one_visit = response.contains_key(header::SET_COOKIE)
+            && !response
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(is_building_block);
+        tokens(response, header::VARY)
+            .chain(signed_in.then(|| header::AUTHORIZATION.to_string()))
+            .chain(for_one_visit.then(|| "*".to_string()))
+            // These never change here, or have a rule of their own.
+            .filter(|name| {
+                !name.starts_with("sec-ch-")
+                    && !matches!(
+                        name.as_str(),
+                        "accept-encoding" | "accept-language" | "origin" | "user-agent"
+                    )
+            })
+            .map(|name| {
+                // `*` means "more than the headers". No request has a header of
+                // that name, so any checksum keeps the copy from answering.
+                let checksum = match name.as_str() {
+                    "*" => Some(0),
+                    _ => header_checksum(&self.headers, &name),
+                };
+                (name, checksum)
+            })
+            .collect()
+    }
+
+    /// Save a response that [`Self::keep`] approved of. Blocks.
+    pub fn save(&self, cache: &Cache, body: &[u8], metadata: Metadata) {
+        if body.is_empty() {
+            debug!(target: "hook", "not saved (empty): {}", self.key);
+            return;
+        }
+        match cache.write(&self.key, body, metadata) {
+            Ok(WriteOutcome::Stored) => {
+                info!(target: "hook", "saved {} ({} bytes)", self.key, body.len());
+            }
+            Ok(WriteOutcome::KeptExisting) => {
+                debug!(target: "hook", "not saved (there is a file): {}", self.key);
+            }
+            Err(e) => warn!(target: "hook", "cannot save {}: {e}", self.key),
+        }
     }
 }
 
-/// Drive a single upstream GET with timeout + 2xx-only acceptance. Returns
-/// `None` (and logs a `BYPASS reason=…` line) on any failure mode that the
-/// platform layer should surface as a network error.
-async fn run_fetch(url: &str, request_headers: &http::HeaderMap) -> Option<reqwest::Response> {
-    let fetch_fut = http_fetcher::fetch(url, request_headers);
-    let response = match tokio::time::timeout(UPSTREAM_TIMEOUT, fetch_fut).await {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            warn!(target: "hook", "BYPASS reason=upstream_error url={} err={}", url, e);
-            return None;
-        }
-        Err(_) => {
-            warn!(
-                target: "hook",
-                "BYPASS reason=timeout url={} after={:?}",
-                url, UPSTREAM_TIMEOUT
-            );
-            return None;
-        }
-    };
+/// Why this response is out of date as soon as it arrives, if it is.
+pub fn single_use(response: &HeaderMap) -> Option<&'static str> {
+    ["no-store", "no-cache", "max-age=0", "s-maxage=0"]
+        .into_iter()
+        .find(|directive| has_directive(response, directive))
+}
 
-    let status = response.status();
-    if !status.is_success() {
-        warn!(
-            target: "hook",
-            "BYPASS reason=non_2xx url={} status={}",
-            url, status
-        );
-        return None;
+/// Whether any `Cache-Control` line contains `wanted`, which is either a name
+/// (`private`) or a name with a value (`max-age=0`).
+fn has_directive(headers: &HeaderMap, wanted: &str) -> bool {
+    tokens(headers, header::CACHE_CONTROL).any(|token| {
+        let token = token.replace([' ', '"'], "");
+        token == wanted || token.split('=').next() == Some(wanted)
+    })
+}
+
+/// The comma-separated values of a header in lower case, from all its lines.
+fn tokens(headers: &HeaderMap, name: impl AsHeaderName) -> impl Iterator<Item = String> + '_ {
+    headers
+        .get_all(name)
+        .into_iter()
+        .filter_map(|line| line.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+}
+
+/// `Text/HTML; charset=utf-8` → `text/html`
+fn without_parameters(value: &str) -> String {
+    let essence = value.split(';').next().unwrap_or_default();
+    essence.trim().to_ascii_lowercase()
+}
+
+/// `None` when the request has no such header. A checksum, because the value
+/// may be a secret and this ends up in a file.
+fn header_checksum(headers: &HeaderMap, name: &str) -> Option<u32> {
+    let mut lines = headers.get_all(name).iter().peekable();
+    lines.peek()?;
+    let mut hasher = crc32fast::Hasher::new();
+    for line in lines {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
     }
+    Some(hasher.finalize())
+}
 
-    Some(response)
+/// A server on this computer is usually the user's own, its files at hand.
+fn is_this_computer(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(name)) => {
+            let name = name.trim_end_matches('.');
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => true,
+    }
+}
+
+/// Responses that go on for as long as the page listens.
+fn is_endless(content_type: &str) -> bool {
+    matches!(
+        without_parameters(content_type).as_str(),
+        "text/event-stream" | "multipart/x-mixed-replace"
+    )
+}
+
+fn is_download(response: &HeaderMap) -> bool {
+    // The file name in there is often not ASCII.
+    response
+        .get(header::CONTENT_DISPOSITION)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()))
+        .is_some_and(|disposition| without_parameters(&disposition) == "attachment")
+}
+
+/// What pages are made of, as opposed to documents and data.
+fn is_building_block(content_type: &str) -> bool {
+    let essence = without_parameters(content_type);
+    [
+        "application/font",
+        "application/x-font",
+        "audio/",
+        "font/",
+        "image/",
+        "video/",
+    ]
+    .iter()
+    .any(|family| essence.starts_with(family))
+        || matches!(
+            essence.as_str(),
+            "application/javascript"
+                | "application/vnd.ms-fontobject"
+                | "application/wasm"
+                | "application/x-javascript"
+                | "text/css"
+                | "text/javascript"
+        )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Unsatisfiable;
+
+/// The part of a file that the request asks for, as players of sound and video
+/// do. `None` is all of it, which is always a valid answer and good enough for
+/// the rare forms: several parts at once, or a part that only counts if the
+/// file is still the same (`If-Range`).
+fn requested_range(
+    headers: &HeaderMap,
+    length: usize,
+) -> Result<Option<Range<usize>>, Unsatisfiable> {
+    let Some((first, last)) = headers
+        .get(header::RANGE)
+        .filter(|_| !headers.contains_key(header::IF_RANGE))
+        .and_then(|value| value.to_str().ok()?.trim().strip_prefix("bytes="))
+        .and_then(|range| range.split_once('-'))
+    else {
+        return Ok(None);
+    };
+    let range = match (first.trim(), last.trim()) {
+        ("", count) => count.parse().map(|n| length.saturating_sub(n)..length),
+        (first, "") => first.parse().map(|first| first..length),
+        (first, last) => first.parse().and_then(|first| {
+            let last: usize = last.parse()?;
+            Ok(first..last.saturating_add(1).min(length))
+        }),
+    };
+    match range {
+        Ok(range) if range.is_empty() => Err(Unsatisfiable),
+        Ok(range) => Ok(Some(range)),
+        Err(_) => Ok(None),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::header::HeaderMap;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tempfile::TempDir;
 
-    /// `forward_response_headers` keeps semantically meaningful upstream
-    /// headers (Set-Cookie, Cache-Control, ETag) and drops the hop-by-hop /
-    /// reqwest-already-handled blacklist (Connection, Content-Encoding,
-    /// Content-Length). Multi-value Set-Cookie produces multiple entries.
-    #[test]
-    fn forward_response_headers_filters_blacklist() {
-        let mut h = HeaderMap::new();
-        h.insert("content-type", "text/html; charset=utf-8".parse().unwrap());
-        h.append("set-cookie", "a=1; Path=/".parse().unwrap());
-        h.append("set-cookie", "b=2; Secure".parse().unwrap());
-        h.insert("cache-control", "no-store".parse().unwrap());
-        h.insert("etag", "\"abc\"".parse().unwrap());
-        h.insert("connection", "keep-alive".parse().unwrap());
-        h.insert("content-encoding", "gzip".parse().unwrap());
-        h.insert("content-length", "1234".parse().unwrap());
-        h.insert("transfer-encoding", "chunked".parse().unwrap());
+    type Lines = &'static [(&'static str, &'static str)];
 
-        let (ct, extras) = forward_response_headers(&h);
-        assert_eq!(ct.as_deref(), Some("text/html; charset=utf-8"));
-
-        // Easy-to-read shape check: collect names lower-case for assertions.
-        let lc_names: Vec<String> = extras.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
-
-        // Kept.
-        assert!(lc_names.iter().any(|n| n == "cache-control"));
-        assert!(lc_names.iter().any(|n| n == "etag"));
-        // Multiple Set-Cookie preserved as separate entries.
-        let cookie_count = lc_names.iter().filter(|n| n == &"set-cookie").count();
-        assert_eq!(cookie_count, 2);
-
-        // Stripped.
-        assert!(!lc_names.iter().any(|n| n == "connection"));
-        assert!(!lc_names.iter().any(|n| n == "content-encoding"));
-        assert!(!lc_names.iter().any(|n| n == "content-length"));
-        assert!(!lc_names.iter().any(|n| n == "transfer-encoding"));
-        // Content-Type is reported via the dedicated return value, not
-        // duplicated in extras.
-        assert!(!lc_names.iter().any(|n| n == "content-type"));
+    fn map(lines: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in lines {
+            headers.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
     }
 
-    /// Empty header map → no content-type, empty extras (no panics).
-    #[test]
-    fn forward_response_headers_handles_empty_map() {
-        let h = HeaderMap::new();
-        let (ct, extras) = forward_response_headers(&h);
-        assert!(ct.is_none());
-        assert!(extras.is_empty());
+    fn get(url: &str, headers: &[(&str, &str)]) -> Request {
+        Request::new(&Method::GET, url, &map(headers)).unwrap()
     }
 
-    /// `headers_for_sidecar` strips `Set-Cookie` (case-insensitive) so HIT
-    /// replay never re-emits a stale session cookie, while keeping every
-    /// other forwarded header (CORS, Cache-Control, Vary, ETag, X-Custom).
-    /// Multi-value Set-Cookie entries are all dropped.
+    /// A cache with what the site answered to `request`.
+    fn cache_with(request: &Request, body: &[u8], response: &[(&str, &str)]) -> (TempDir, Cache) {
+        let folder = TempDir::new().unwrap();
+        let cache = Cache::at(folder.path());
+        let metadata = request.keep(StatusCode::OK, &map(response)).unwrap();
+        request.save(&cache, body, metadata);
+        (folder, cache)
+    }
+
+    /// What the user does to the file for [`URL`].
+    fn edit(folder: &TempDir) {
+        std::fs::write(folder.path().join("x.com/app.js"), b"edited").unwrap();
+    }
+
+    const URL: &str = "https://x.com/app.js";
+    const SCRIPT: (&str, &str) = ("content-type", "text/javascript");
+
     #[test]
-    fn headers_for_sidecar_strips_set_cookie_case_insensitive() {
-        let extras = vec![
-            (
-                "Access-Control-Allow-Origin".to_string(),
-                "https://app.example.com".to_string(),
-            ),
-            ("Set-Cookie".to_string(), "a=1; Path=/".to_string()),
-            ("set-cookie".to_string(), "b=2; Secure".to_string()),
-            ("SET-COOKIE".to_string(), "c=3".to_string()),
-            ("Cache-Control".to_string(), "max-age=300".to_string()),
-            ("Vary".to_string(), "Accept-Encoding".to_string()),
-            ("ETag".to_string(), "\"abc\"".to_string()),
-            ("X-Custom".to_string(), "keep-me".to_string()),
+    fn some_requests_are_left_alone() {
+        let ours = |method: Method, url: &str, headers: Lines| {
+            Request::new(&method, url, &map(headers)).is_some()
+        };
+        assert!(ours(Method::GET, URL, &[]));
+        assert!(ours(
+            Method::GET,
+            URL,
+            &[
+                ("connection", "keep-alive"),
+                ("upgrade-insecure-requests", "1")
+            ]
+        ));
+        assert!(ours(Method::GET, "https://localhost.example.com/", &[]));
+        assert!(ours(Method::GET, "http://192.168.0.1/", &[]));
+
+        assert!(!ours(Method::POST, URL, &[]));
+        assert!(!ours(Method::HEAD, URL, &[]));
+        assert!(!ours(Method::GET, URL, &[("upgrade", "WebSocket")]));
+        assert!(!ours(Method::GET, URL, &[("sec-websocket-key", "dGhl")]));
+        for url in [
+            "http://localhost:3000/",
+            "http://LOCALHOST./",
+            "http://app.localhost/",
+            "http://127.0.0.1:3000/",
+            "http://127.1.2.3/",
+            "http://0.0.0.0/",
+            "http://[::1]:3000/",
+            "data:text/plain,x",
+            "file:///etc/hosts",
+        ] {
+            assert!(!ours(Method::GET, url, &[]), "{url}");
+        }
+    }
+
+    #[test]
+    fn untouched_copies_step_back_for_live_data() {
+        let (folder, cache) = cache_with(&get(URL, &[]), b"site", &[SCRIPT]);
+        let cases: &[(Lines, bool)] = &[
+            (&[], true),
+            // An ordinary reload, and a page that revalidates.
+            (&[("cache-control", "max-age=0")], true),
+            (&[("if-none-match", "\"1\"")], true),
+            (&[("cache-control", "max-age=0, No-Cache")], false),
+            (&[("cache-control", "no-store")], false),
+            (&[("pragma", "no-cache")], false),
+            (&[("authorization", "Bearer 1")], false),
+            (&[("accept", "*/*, Text/Event-Stream;q=1")], false),
         ];
-
-        let kept = headers_for_sidecar(&extras);
-        let lc_names: Vec<String> = kept.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
-
-        // No Set-Cookie variants survive.
-        assert!(
-            !lc_names.iter().any(|n| n == "set-cookie"),
-            "set-cookie must be stripped (case-insensitive); got {:?}",
-            lc_names
-        );
-
-        // Everything else is preserved.
-        assert!(lc_names.iter().any(|n| n == "access-control-allow-origin"));
-        assert!(lc_names.iter().any(|n| n == "cache-control"));
-        assert!(lc_names.iter().any(|n| n == "vary"));
-        assert!(lc_names.iter().any(|n| n == "etag"));
-        assert!(lc_names.iter().any(|n| n == "x-custom"));
-
-        // Order of kept entries matches input order.
-        assert_eq!(kept.len(), 5);
-        assert_eq!(kept[0].0, "Access-Control-Allow-Origin");
-        assert_eq!(kept[1].0, "Cache-Control");
-        assert_eq!(kept[2].0, "Vary");
-        assert_eq!(kept[3].0, "ETag");
-        assert_eq!(kept[4].0, "X-Custom");
-    }
-
-    #[tokio::test]
-    async fn evaluate_returns_empty_body_without_writing_cache() {
-        let temp_root = tempfile::tempdir().expect("temp cache root");
-        let cache = Cache::at(temp_root.path());
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test server");
-        let addr = listener.local_addr().expect("test server addr");
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept request");
-            let mut request = [0u8; 1024];
-            let _ = stream.read(&mut request).await.expect("read request");
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n",
-                )
-                .await
-                .expect("write response");
-        });
-
-        let url = format!("http://{addr}/empty-policy-response.txt");
-        let cache_key = CacheKey::from_url(&url).expect("cache key");
-        let decision = evaluate(&cache, &url, &HeaderMap::new()).await;
-        server.await.expect("server task");
-
-        match decision {
-            Decision::Respond {
-                body, content_type, ..
-            } => {
-                assert!(body.is_empty());
-                assert_eq!(content_type.as_deref(), Some("text/plain"));
-            }
-            Decision::Bypass => panic!("empty 200 response should still be returned"),
+        for (headers, answers) in cases {
+            let found = get(URL, headers).find(&cache);
+            assert_eq!(found.is_some(), *answers, "{headers:?}");
         }
 
-        assert!(
-            cache.read(&cache_key).is_none(),
-            "empty response bodies must not be persisted"
+        edit(&folder);
+        for (headers, _) in cases {
+            let found = get(URL, headers).find(&cache);
+            assert_eq!(found.unwrap().body, b"edited", "{headers:?}");
+        }
+    }
+
+    #[test]
+    fn untouched_copies_respect_vary() {
+        let saved_for = get(URL, &[("accept", "text/html"), ("x-key", "secret")]);
+        let cases: &[(&str, Lines, bool)] = &[
+            ("Accept", &[("accept", "text/html")], true),
+            ("Accept", &[("accept", "application/json")], false),
+            ("RSC, Accept-Encoding", &[], true),
+            ("RSC, Accept-Encoding", &[("rsc", "1")], false),
+            ("X-Key", &[("x-key", "secret")], true),
+            ("X-Key", &[("x-key", "other")], false),
+            ("X-Key", &[], false),
+            ("Cookie", &[], true),
+            ("Cookie", &[("cookie", "sid=1")], false),
+            ("User-Agent", &[("user-agent", "newer")], true),
+            ("Sec-CH-UA", &[("sec-ch-ua", "newer")], true),
+            ("*", &[], false),
+        ];
+        for (vary, headers, answers) in cases {
+            let (folder, cache) = cache_with(&saved_for, b"site", &[SCRIPT, ("vary", vary)]);
+            let found = get(URL, headers).find(&cache);
+            assert_eq!(found.is_some(), *answers, "{vary} {headers:?}");
+            let sidecar = folder.path().join("x.com/app.js.meta.json");
+            let sidecar = std::fs::read_to_string(sidecar).unwrap();
+            assert!(!sidecar.contains("secret"), "{sidecar}");
+        }
+    }
+
+    /// What a signed-in page got is saved so that it can be edited, but nobody
+    /// gets it as it is.
+    #[test]
+    fn signed_in_answers_only_come_back_edited() {
+        let signed_in = get(URL, &[("authorization", "Bearer 1")]);
+        let (folder, cache) = cache_with(&signed_in, b"yours", &[SCRIPT]);
+        assert!(signed_in.find(&cache).is_none());
+        assert!(get(URL, &[]).find(&cache).is_none());
+        edit(&folder);
+        assert!(signed_in.find(&cache).is_some());
+    }
+
+    #[test]
+    fn pages_that_came_with_a_cookie_only_come_back_edited() {
+        for (content_type, answers) in [
+            ("text/html; charset=utf-8", false),
+            ("application/json", false),
+            ("text/javascript", true),
+            ("image/png", true),
+        ] {
+            let request = get(URL, &[]);
+            let response = [("content-type", content_type), ("set-cookie", "sid=1")];
+            let (folder, cache) = cache_with(&request, b"site", &response);
+            assert_eq!(request.find(&cache).is_some(), answers, "{content_type}");
+            edit(&folder);
+            assert!(request.find(&cache).is_some(), "{content_type}");
+        }
+    }
+
+    #[test]
+    fn other_sites_get_what_the_site_allows() {
+        const PAGE: &str = "https://page.example";
+        const FROM_PAGE: Lines = &[("origin", PAGE)];
+        const JSON: (&str, &str) = ("content-type", "application/json");
+        const ALLOW_ALL: (&str, &str) = ("access-control-allow-origin", "*");
+        const ALLOW_PAGE: (&str, &str) = ("access-control-allow-origin", PAGE);
+        const ALLOW_OTHER: (&str, &str) = ("access-control-allow-origin", "https://other.example");
+        let cases: &[(Lines, Lines, bool, Option<&str>)] = &[
+            (&[SCRIPT, ALLOW_ALL], FROM_PAGE, true, Some("*")),
+            (&[SCRIPT, ALLOW_PAGE], FROM_PAGE, true, Some(PAGE)),
+            (&[SCRIPT], &[], true, None),
+            (&[JSON], &[("origin", "https://x.com")], true, None),
+            // Building blocks are opened to the page, but not data.
+            (&[SCRIPT], FROM_PAGE, false, Some(PAGE)),
+            (&[SCRIPT, ALLOW_OTHER], FROM_PAGE, false, Some(PAGE)),
+            (&[JSON], FROM_PAGE, false, None),
+            (&[JSON, ALLOW_OTHER], FROM_PAGE, false, Some(ALLOW_OTHER.1)),
+        ];
+        let allowed = |answer: &Response<Vec<u8>>| {
+            let values = answer
+                .headers()
+                .get_all(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+            Vec::from_iter(
+                values
+                    .iter()
+                    .map(|value| value.to_str().unwrap().to_owned()),
+            )
+        };
+        for (response, headers, untouched, expected) in cases {
+            let (folder, cache) = cache_with(&get(URL, &[]), b"site", response);
+            let request = get(URL, headers);
+            assert_eq!(request.find(&cache).is_some(), *untouched, "{response:?}");
+            edit(&folder);
+            let answer = request.answer(request.find(&cache).unwrap());
+            assert_eq!(allowed(&answer), Vec::from_iter(*expected), "{response:?}");
+        }
+
+        // Files that the user added. A sidecar can open them.
+        let folder = TempDir::new().unwrap();
+        let site = folder.path().join("api.example");
+        std::fs::create_dir(&site).unwrap();
+        for name in ["me.json", "open.json", "app.js"] {
+            std::fs::write(site.join(name), b"{}").unwrap();
+        }
+        let sidecar = r#"{"forwarded_headers": [["Access-Control-Allow-Origin", "*"]]}"#;
+        std::fs::write(site.join("open.json.meta.json"), sidecar).unwrap();
+        for (name, expected) in [
+            ("me.json", None),
+            ("open.json", Some("*")),
+            ("app.js", Some(PAGE)),
+        ] {
+            let request = get(&format!("https://api.example/{name}"), FROM_PAGE);
+            let answer = request.answer(request.find(&Cache::at(folder.path())).unwrap());
+            assert_eq!(allowed(&answer), Vec::from_iter(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn answers_make_the_web_view_ask_again() {
+        let request = get(URL, &[]);
+        let caching = "public, max-age=31536000, immutable";
+        let (_folder, cache) = cache_with(
+            &request,
+            b"site",
+            &[
+                SCRIPT,
+                ("cache-control", caching),
+                ("etag", "\"1\""),
+                ("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT"),
+                ("expires", "Fri, 01 Jan 2027 00:00:00 GMT"),
+                ("date", "Fri, 25 Dec 2026 00:00:00 GMT"),
+                ("age", "7"),
+                ("content-encoding", "gzip"),
+                ("content-length", "1234"),
+                ("transfer-encoding", "chunked"),
+                ("set-cookie", "sid=1"),
+                ("content-security-policy", "default-src 'self'"),
+                ("link", "</a.css>; rel=preload"),
+                ("link", "</b.css>; rel=preload"),
+            ],
         );
-        assert!(
-            !temp_root.path().join(cache_key.to_string()).exists(),
-            "cache body file should not exist for empty responses"
+        let stored = request.find(&cache).unwrap();
+        assert_eq!(stored.metadata.etag.as_deref(), Some("\"1\""));
+        assert_eq!(stored.metadata.header("cache-control"), Some(caching));
+        assert_eq!(stored.metadata.header("set-cookie"), None);
+
+        let answer = request.answer(stored);
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(answer.body(), b"site");
+        assert_eq!(
+            *answer.headers(),
+            map(&[
+                SCRIPT,
+                ("accept-ranges", "bytes"),
+                ("cache-control", "no-cache"),
+                ("content-length", "4"),
+                ("content-security-policy", "default-src 'self'"),
+                ("link", "</a.css>; rel=preload"),
+                ("link", "</b.css>; rel=preload"),
+            ])
         );
-        assert!(
-            !temp_root
-                .path()
-                .join(format!("{cache_key}.meta.json"))
-                .exists(),
-            "cache sidecar should not exist for empty responses"
-        );
+        // On Windows an answer comes back as if the site had sent it.
+        assert!(request.keep(answer.status(), answer.headers()).is_err());
+    }
+
+    #[test]
+    fn players_get_the_part_they_ask_for() {
+        let audio = [("content-type", "audio/mpeg")];
+        let (_folder, cache) = cache_with(&get(URL, &[]), b"0123456789", &audio);
+        for (range, status, body, content_range) in [
+            ("bytes=0-1", 206, "01", Some("bytes 0-1/10")),
+            ("bytes=0-", 206, "0123456789", Some("bytes 0-9/10")),
+            ("bytes=7-99", 206, "789", Some("bytes 7-9/10")),
+            ("bytes=-3", 206, "789", Some("bytes 7-9/10")),
+            ("bytes=-99", 206, "0123456789", Some("bytes 0-9/10")),
+            ("bytes=10-", 416, "", Some("bytes */10")),
+            ("bytes=-0", 416, "", Some("bytes */10")),
+            ("bytes=0-1,4-5", 200, "0123456789", None),
+            ("bytes=x-y", 200, "0123456789", None),
+            ("lines=0-1", 200, "0123456789", None),
+        ] {
+            let request = get(URL, &[("range", range)]);
+            let answer = request.answer(request.find(&cache).unwrap());
+            assert_eq!(answer.status().as_u16(), status, "{range}");
+            assert_eq!(answer.body(), body.as_bytes(), "{range}");
+            let header = |name: &str| answer.headers().get(name).map(|v| v.to_str().unwrap());
+            assert_eq!(header("content-range"), content_range, "{range}");
+            assert_eq!(header("content-length"), Some(&*body.len().to_string()));
+        }
+        let request = get(URL, &[("range", "bytes=0-1"), ("if-range", "\"1\"")]);
+        let answer = request.answer(request.find(&cache).unwrap());
+        assert_eq!(answer.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn the_response_decides_what_is_saved() {
+        let request = get(URL, &[]);
+        let saved: &[Lines] = &[
+            &[],
+            &[("cache-control", "public, max-age=300")],
+            &[("cache-control", "max-age=300, must-revalidate")],
+            &[("content-disposition", "inline; filename=attachment")],
+            &[("content-length", "536870912")],
+            &[("set-cookie", "sid=1")],
+            &[("vary", "Cookie")],
+        ];
+        for headers in saved {
+            let kept = request.keep(StatusCode::OK, &map(headers));
+            assert!(kept.is_ok(), "{headers:?}");
+        }
+        let not_saved: &[(Lines, &str)] = &[
+            (&[("cache-control", "No-Store")], "no-store"),
+            (&[("cache-control", "no-cache")], "no-cache"),
+            (&[("cache-control", "private, max-age=300")], "private"),
+            (&[("cache-control", "public, max-age=0")], "max-age=0"),
+            (&[("cache-control", "max-age=\"0\"")], "max-age=0"),
+            (&[("cache-control", "s-maxage=0")], "s-maxage=0"),
+            (
+                &[("cache-control", "public"), ("cache-control", "no-store")],
+                "no-store",
+            ),
+            (&[("content-type", "Text/Event-Stream; q=1")], "stream"),
+            (&[("content-disposition", "Attachment; x=y")], "download"),
+            (&[("content-length", "536870913")], "size"),
+        ];
+        for (headers, reason) in not_saved {
+            let kept = request.keep(StatusCode::OK, &map(headers));
+            assert_eq!(kept, Err(*reason), "{headers:?}");
+        }
+        for status in [201, 202, 206, 301, 304, 404, 503] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(request.keep(status, &map(&[])), Err("status"), "{status}");
+        }
+        let secretive = get(URL, &[("cache-control", "no-store")]);
+        assert!(secretive.keep(StatusCode::OK, &map(&[])).is_err());
+
+        let mut foreign = map(&[]);
+        let name = HeaderValue::from_bytes("attachment; filename=\"\u{e9}.zip\"".as_bytes());
+        foreign.insert(header::CONTENT_DISPOSITION, name.unwrap());
+        assert_eq!(request.keep(StatusCode::OK, &foreign), Err("download"));
+    }
+
+    #[test]
+    fn empty_bodies_are_not_saved() {
+        let request = get(URL, &[]);
+        let (folder, cache) = cache_with(&request, b"", &[SCRIPT]);
+        assert!(request.find(&cache).is_none());
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 }

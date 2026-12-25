@@ -269,69 +269,33 @@ fn parse_version(s: &str, which: &str) -> Option<semver::Version> {
     }
 }
 
-/// Fetch `latest.json` from the GitHub releases mirror and return its
-/// `version` field as a `String`. All errors (network, non-2xx HTTP,
-/// JSON parse, missing field) log at warn and resolve to `None` so the
-/// caller can `let-else` bail without further matching.
-///
-/// `reqwest` is already a direct dep (used by the cache_store fetcher);
-/// we don't share the existing client because that one is wired with
-/// MITM-specific defaults. A fresh, plain client with rustls is fine for
-/// a single one-shot GET to GitHub.
+/// The newest version according to `latest.json` on GitHub. A failure is only
+/// logged: the next check comes by itself.
 #[cfg(target_os = "windows")]
 async fn fetch_latest_version() -> Option<String> {
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent(concat!("pouch-updater/", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(target: "hook", "[updater] reqwest client build failed: {e}");
-            return None;
-        }
-    };
-    let response = match client.get(LATEST_JSON_URL).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(target: "hook", "[updater] fetch latest.json failed: {e}");
-            return None;
-        }
-    };
-    if !response.status().is_success() {
-        warn!(
-            target: "hook",
-            "[updater] latest.json HTTP {}",
-            response.status()
-        );
-        return None;
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        version: String,
     }
-    // NOTE: we deliberately avoid `response.json()` here — it requires
-    // reqwest's `json` cargo feature, which isn't enabled in our build
-    // (reqwest is a transitive dep we don't directly own). Read the body
-    // as text and parse with `serde_json` (already a direct dep) instead.
-    let body = match response.text().await {
-        Ok(t) => t,
-        Err(e) => {
-            warn!(target: "hook", "[updater] latest.json read body failed: {e}");
-            return None;
-        }
+    let manifest = async {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .user_agent(concat!("pouch-updater/", env!("CARGO_PKG_VERSION")))
+            .build()?
+            .get(LATEST_JSON_URL)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Manifest>()
+            .await
     };
-    let json: serde_json::Value = match serde_json::from_str(&body) {
-        Ok(j) => j,
+    match manifest.await {
+        Ok(manifest) => Some(manifest.version),
         Err(e) => {
-            warn!(target: "hook", "[updater] latest.json parse failed: {e}");
-            return None;
+            warn!(target: "hook", "[updater] cannot read latest.json: {e}");
+            None
         }
-    };
-    let version = json["version"].as_str().map(str::to_string);
-    if version.is_none() {
-        warn!(
-            target: "hook",
-            "[updater] latest.json has no `version` field; payload = {json}"
-        );
     }
-    version
 }
 
 /// Show the "soft update" dialog on Windows. Branches on

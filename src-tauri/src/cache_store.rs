@@ -99,6 +99,11 @@ impl CacheKey {
         Ok(Self { names, url })
     }
 
+    /// The address of the file, in its normal form.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
     fn body_path(&self, root: &Path) -> PathBuf {
         let mut path = root.to_path_buf();
         path.extend(&self.names);
@@ -324,9 +329,10 @@ pub fn should_cache(cache_control: Option<&str>) -> CachePolicy {
     CachePolicy::Store
 }
 
-/// What the sidecar holds. Fields without a value in the files of older
-/// versions need a default.
+/// What the sidecar holds. No field is required: older versions did not write
+/// all of them, and users can write a sidecar for a file of their own.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct Metadata {
     pub original_url: String,
     pub content_type: Option<String>,
@@ -334,21 +340,20 @@ pub struct Metadata {
     pub last_modified: Option<String>,
     /// ISO 8601 timestamp of when the entry was written.
     pub saved_at: String,
-    /// The other headers of the response, sent again with the file.
-    #[serde(default)]
+    /// The other headers of the response.
     pub forwarded_headers: Vec<(String, String)>,
     /// The request headers that the site says its answer depends on (`Vary`),
-    /// with the values they had. `null` stands for a header that was not sent.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub vary: BTreeMap<String, Option<String>>,
+    /// with checksums of the values they had. `null` means "not sent".
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub vary: BTreeMap<String, Option<u32>>,
     /// Checksum of the body as Pouch saved it, which is how an edited file is
     /// told from an untouched one. [`Cache::write`] fills it in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
 }
 
 impl Metadata {
-    /// The first value of a replayed header.
+    /// The first value among [`Self::forwarded_headers`].
     pub fn header(&self, name: &str) -> Option<&str> {
         self.forwarded_headers
             .iter()

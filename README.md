@@ -188,6 +188,11 @@ To customize a response, edit the file on disk and reload. To fall back to the l
 
 Hosts and URL patterns listed in `ignore_urls` are fetched but never written to `overrides/`, which is the right setting for analytics endpoints and other things you don't want to freeze.
 
+On Windows, WebView2 limits what Pouch can reach:
+
+- The page of a frame that belongs to another site, and files loaded by web workers, are not stashed automatically. Put the file in `overrides/` yourself and Pouch serves it.
+- When such a frame contains a frame of yet another site, the files in that inner frame are neither stashed nor replaced.
+
 ## Uninstall
 
 ### macOS (Homebrew)
