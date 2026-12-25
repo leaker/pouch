@@ -1,19 +1,22 @@
 //! What wry leaves out of its web views on Windows.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::webview::PlatformWebview;
 use tauri::{Manager, WebviewWindow};
-use tracing::warn;
+use tracing::{error, warn};
 use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2FrameInfo2,
     ICoreWebView2NewWindowRequestedEventArgs as NewWindowArgs,
     ICoreWebView2NewWindowRequestedEventArgs3, COREWEBVIEW2_FRAME_KIND,
     COREWEBVIEW2_FRAME_KIND_MAIN_FRAME, COREWEBVIEW2_KEY_EVENT_KIND,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, NewWindowRequestedEventHandler,
-    WindowCloseRequestedEventHandler,
+    ProcessFailedEventHandler, WindowCloseRequestedEventHandler,
 };
 use windows::core::{Interface, Result, HSTRING, PWSTR};
 use windows::Win32::Foundation::RECT;
@@ -21,8 +24,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_F5, VK_R, VK_SHIFT,
 };
 
-use crate::external;
 use crate::hook::renewal;
+use crate::{dialog, external};
 
 /// Close `window` when its page calls `window.close()`. wry only takes the web
 /// view out of it, and an empty window would stay.
@@ -145,6 +148,49 @@ pub(crate) fn watch_for_reloads(window: &WebviewWindow) {
         unsafe {
             view.controller()
                 .add_AcceleratorKeyPressed(&handler, &mut token)
+        }
+    });
+}
+
+/// Offer a restart when the process behind all web views has ended, for example
+/// because of the graphics driver. Every window is empty from then on.
+pub(crate) fn watch_for_crashes(window: &WebviewWindow) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    let (app, label) = (window.app_handle().clone(), window.label().to_owned());
+    with_view(window, move |view| {
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            // SAFETY: WebView2 calls its handlers on the UI thread.
+            unsafe { args.ProcessFailedKind(&mut kind)? };
+            if kind != COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                // WebView2 starts these again, or shows a page that says so.
+                warn!(target: "hook", "[window] {label}: a process of WebView2 failed ({})", kind.0);
+            } else if !TOLD.swap(true, Ordering::Relaxed) {
+                error!(target: "hook", "[window] WebView2 has ended; all windows are empty");
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let restart = dialog::ask(
+                        &app,
+                        "The pages have stopped",
+                        "Microsoft Edge WebView2, which shows the pages, has ended unexpectedly. \
+                         Restart Pouch to open them again.",
+                        "Restart Pouch",
+                        "Quit",
+                    );
+                    if restart.await {
+                        app.restart();
+                    }
+                    app.exit(0);
+                });
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        // SAFETY: called on the UI thread with a live web view.
+        unsafe {
+            let core = view.controller().CoreWebView2()?;
+            core.add_ProcessFailed(&handler, &mut token)
         }
     });
 }

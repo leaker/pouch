@@ -110,6 +110,7 @@ pub(crate) fn open(app: &AppHandle, url: Url) -> tauri::Result<WebviewWindow> {
         crate::webview2::close_with_page(&window);
         crate::webview2::follow_links_to_apps(&window);
         crate::webview2::watch_for_reloads(&window);
+        crate::webview2::watch_for_crashes(&window);
         window.navigate(url)?;
     }
     geometry::remember(&window);
@@ -167,6 +168,7 @@ fn open_for_page(app: &AppHandle, url: Url, features: NewWindowFeatures) -> NewW
         crate::webview2::close_with_page(&window);
         crate::webview2::follow_links_to_apps(&window);
         crate::webview2::watch_for_reloads(&window);
+        crate::webview2::watch_for_crashes(&window);
         // WebView2 wants the handler added after it has been given the window.
         // That happens on this thread once this function has returned; from
         // another thread, the handler has to queue up behind it.
