@@ -27,6 +27,7 @@
 //! - **Links to other apps.** See [`crate::external`].
 //! - **Finding.** The find bar takes a web view for a text that can be edited.
 //! - **Downloads.** See [`crate::downloads`].
+//! - **The name of the browser.** See [`user_agent`].
 //! - **Scripts.** Pages get those from `inject/` as they are when a page is
 //!   loaded again, and none of those that Tauri and wry have for their own apps.
 //!
@@ -43,7 +44,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::NSTextField;
-use objc2_foundation::{ns_string, NSError, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{ns_string, NSBundle, NSError, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::{
     WKFrameInfo, WKNavigationAction, WKNavigationActionPolicy, WKNavigationType,
     WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
@@ -59,6 +60,20 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 /// wry's own [`decide`] and [`create_window`].
 static WRY_DECIDES: OnceLock<Imp> = OnceLock::new();
 static WRY_CREATES: OnceLock<Imp> = OnceLock::new();
+
+/// What Safari on this Mac calls itself. A web view leaves out the last part,
+/// with the version, and some sites then ask for a newer browser. (WebView2
+/// calls itself Edge.)
+pub(crate) fn user_agent() -> Option<String> {
+    let safari = NSBundle::bundleWithPath(ns_string!("/Applications/Safari.app"))?;
+    let version = safari.objectForInfoDictionaryKey(ns_string!("CFBundleShortVersionString"))?;
+    let version = version.downcast::<NSString>().ok()?;
+    // Safari names this macOS and this WebKit on every Mac.
+    Some(format!(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
+         (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+    ))
+}
 
 /// Fill the gaps. Call it for every new window: the first call changes the
 /// classes, which later windows share.

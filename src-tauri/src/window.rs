@@ -196,7 +196,6 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let label = format!("{label}{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let app_for_popups = app.clone();
-    #[cfg_attr(target_os = "macos", expect(unused_mut))]
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title(title)
         // Pouch is a debugging tool: release builds have the inspector too.
@@ -208,6 +207,10 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
         .on_document_title_changed(show_page_title)
         .on_page_load(show_progress)
         .on_new_window(move |url, features| open_for_page(&app_for_popups, url, features));
+    #[cfg(target_os = "macos")]
+    if let Some(name) = crate::webkit::user_agent() {
+        builder = builder.user_agent(&name);
+    }
     #[cfg(target_os = "windows")]
     {
         builder = builder.zoom_hotkeys_enabled(true);
