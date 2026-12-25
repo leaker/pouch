@@ -11,7 +11,9 @@
 //!
 //! Design decisions (locked — do not relitigate here):
 //! - Rules live as files in `inject/`, not in `hook.conf.toml`.
-//! - `@match` is glob (`*` matches anything) or `regex:<pattern>` prefix.
+//! - `@match` is glob (`*` matches anything) or `regex:<pattern>` prefix. The
+//!   two forms that everyone knows from Tampermonkey mean the same here, see
+//!   [`globs`].
 //! - Missing `@match` ⇒ skip the file with a warning (no implicit "match all").
 //! - Empty / missing `inject/` ⇒ no initialization script (zero overhead).
 //! - An error in one file, even one of syntax, does not stop the others.
@@ -48,12 +50,12 @@ use crate::util::{pretty_path, user_data_path, UserDataKind};
 const RUNNER: &str = r#"(function (name, everywhere, globs, expressions, run) {
   'use strict';
   var Expression = RegExp, exec = Expression.prototype.exec, apply = Reflect.apply;
-  function fits(glob, text) {
+  function fits(glob, site, text) {
     var g = 0, t = 0, star = -1, taken = 0;
     while (t < text.length) {
       if (g < glob.length && glob[g] === '*') { star = g++; taken = t; }
       else if (g < glob.length && glob[g] === text[t]) { g++; t++; }
-      else if (star >= 0) { g = star + 1; t = ++taken; }
+      else if (star >= 0 && (star >= site || text[taken] !== '/')) { g = star + 1; t = ++taken; }
       else return false;
     }
     while (g < glob.length && glob[g] === '*') g++;
@@ -62,7 +64,7 @@ const RUNNER: &str = r#"(function (name, everywhere, globs, expressions, run) {
   function matches() {
     var address = location.href, i;
     if (everywhere && window === window.top && !(window.opener && address === 'about:blank')) return true;
-    for (i = 0; i < globs.length; i++) if (fits(globs[i], address)) return true;
+    for (i = 0; i < globs.length; i++) if (fits(globs[i][0], globs[i][1], address)) return true;
     for (i = 0; i < expressions.length; i++) {
       try { if (apply(exec, new Expression(expressions[i]), [address])) return true; }
       catch (e) { console.error('[hook-inject] "' + name + '": bad regular expression', expressions[i], e); }
@@ -181,15 +183,45 @@ fn script(place: &str, text: &str) -> Result<String, String> {
     let place = place.replace(|c: char| c.is_whitespace() || c == '"' || c == '\'', "_");
     let source_url = format!("//# sourceURL=inject/{place}");
     lines[header.first_line] = &source_url;
+    let globs: Vec<_> = header.globs.iter().flat_map(|rule| globs(rule)).collect();
     Ok(format!(
         "{runner}({name}, {everywhere}, {globs}, {expressions}, function () {{{code}\n}});",
         runner = RUNNER.replace('\n', ""),
         name = serde_json::json!(name),
         everywhere = header.everywhere,
-        globs = serde_json::json!(header.globs),
+        globs = serde_json::json!(globs),
         expressions = serde_json::json!(header.expressions),
         code = lines.join("\n"),
     ))
+}
+
+/// What [`RUNNER`] compares an address with, for a `@match` line without
+/// `regex:`. The number says how many characters at the start name the site. A
+/// `*` among them does not go past a `/`, any other `*` stands for anything.
+///
+/// - `*://` is any protocol.
+/// - `https://*.example.com/` is `example.com` and all hosts below it.
+///
+/// Otherwise `https://other.example/?://www.example.com/` would get the scripts
+/// for `*://www.example.com/*`.
+fn globs(rule: &str) -> Vec<(String, usize)> {
+    // JavaScript counts in UTF-16.
+    let length = |text: &str| text.encode_utf16().count();
+    let Some((protocol, rest)) = rule.split_once("://") else {
+        return vec![(rule.to_owned(), 0)];
+    };
+    match rest
+        .strip_prefix("*.")
+        .and_then(|rest| rest.split_once('/'))
+    {
+        Some((domain, path)) => ["*.", ""]
+            .map(|below| {
+                let site = format!("{protocol}://{below}{domain}");
+                (format!("{site}/{path}"), length(&site))
+            })
+            .into(),
+        None => vec![(rule.to_owned(), length(protocol))],
+    }
 }
 
 /// What the comment lines from `==UserScript==` to `==/UserScript==` say.
@@ -260,7 +292,7 @@ mod tests {
         Header::read(&text.lines().collect::<Vec<_>>())
     }
 
-    fn globs(text: &str) -> Vec<String> {
+    fn rules(text: &str) -> Vec<String> {
         header(text).expect("a header").globs
     }
 
@@ -295,10 +327,10 @@ mod tests {
         let line = "// @match https://example.com/*\n";
         let other = "// @match https://other.example/*\n";
         let wanted = ["https://example.com/*"];
-        assert_eq!(globs(&format!("{START}{line}{END}{other}")), wanted);
+        assert_eq!(rules(&format!("{START}{line}{END}{other}")), wanted);
         // Without the closing line.
         let text = format!("{START}{line}\nrun();\n{other}");
-        assert_eq!(globs(&text), wanted);
+        assert_eq!(rules(&text), wanted);
     }
 
     #[test]
@@ -361,12 +393,40 @@ mod tests {
         for (rule, hits, misses) in [
             (
                 "https://*.example.com/*",
-                &["https://a.b.example.com/c/d", "https://a.example.com/"][..],
                 &[
-                    "https://example.com/",
+                    "https://a.b.example.com/c/d",
+                    "https://a.example.com/",
+                    "https://example.com/c",
+                ][..],
+                &[
                     "https://aXexample.com/",
                     "https://a.example.com",
+                    "http://a.example.com/",
+                    "https://other.example/a.example.com/",
+                    "https://other.example/?.example.com/",
+                    "https://a.example.com.other.example/",
                 ][..],
+            ),
+            (
+                "*://*.example.com/*",
+                &["https://a.example.com/", "http://example.com/b"],
+                &[
+                    "https://other.example/https://a.example.com/",
+                    "https://other.example/?://example.com/",
+                ],
+            ),
+            (
+                "*://www.example.com/a*c",
+                &[
+                    "https://www.example.com/abc",
+                    "http://www.example.com/a/b/c",
+                ],
+                &["https://other.example/?://www.example.com/abc"],
+            ),
+            (
+                "https://*/a",
+                &["https://x.example/a", "https://x.example/b/a"],
+                &["https://x.example/ab"],
             ),
             (
                 "https://example.com/",
@@ -433,7 +493,7 @@ mod tests {
         let script = script("my site/it's.js", &text).expect("a script");
         let lines: Vec<&str> = script.lines().collect();
         assert!(lines[0].ends_with(
-            "(\"my site/it's.js\", false, [\"https://example.com/*\"], [], \
+            "(\"my site/it's.js\", false, [[\"https://example.com/*\",5]], [], \
              function () {//# sourceURL=inject/my_site/it_s.js"
         ));
         let rest = [
