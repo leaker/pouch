@@ -62,6 +62,17 @@ pub(crate) fn take_over(app: &AppHandle, view: &WKWebView) {
                 );
             }
         }
+        // SAFETY: as above. This one is not in the public protocol: WebKit has
+        // no other way to hand over what the user picks in the context menu,
+        // and drops it if nobody takes it.
+        unsafe {
+            objc::add_method(
+                delegate.class(),
+                sel!(_webView:contextMenuDidCreateDownload:),
+                was_picked as *const (),
+                c"v@:@@",
+            );
+        }
     }
     if let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() {
         let delegate: &AnyObject = (*delegate).as_ref();
@@ -122,6 +133,11 @@ extern "C-unwind" fn became_download(
         downloads.begin(download);
         window::close_if_empty(&downloads.ivars().app, view);
     });
+}
+
+/// "Download Linked File", "Download Image" and the like in the context menu.
+extern "C-unwind" fn was_picked(_: &AnyObject, _: Sel, _: &WKWebView, download: &WKDownload) {
+    with(|downloads| downloads.begin(download));
 }
 
 /// Cmd+Q, "Quit" in the Dock, and logging out.
@@ -192,6 +208,7 @@ define_class!(
             }),));
         }
 
+        /// Asked for a download from the context menu; for others, the web view is.
         #[unsafe(method(download:didReceiveAuthenticationChallenge:completionHandler:))]
         fn did_receive_challenge(
             &self,

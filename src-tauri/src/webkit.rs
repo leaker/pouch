@@ -46,15 +46,16 @@ pub(crate) fn complete(window: &WebviewWindow) -> tauri::Result<()> {
             // SAFETY: `inner()` is this window's live WKWebView, and Tauri
             // runs the closure on the main thread.
             let view = unsafe { &*webview.inner().cast::<WKWebView>() };
+            downloads::take_over(&app, view);
             complete_navigation_delegate(view);
             complete_ui_delegate(view);
             use_webkit_drag_handling(view);
-            downloads::take_over(&app, view);
         });
     })
 }
 
-/// Without this, the proxy could not answer for any https site.
+/// Without this, the proxy could not answer for any https site. Comes after
+/// everything else that adds methods to the delegate.
 fn complete_navigation_delegate(view: &WKWebView) {
     // SAFETY: read and set back on the main thread. The function has the
     // signature of the protocol's method, and the type string says the same.
