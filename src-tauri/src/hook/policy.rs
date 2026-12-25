@@ -298,11 +298,14 @@ pub fn single_use(response: &HeaderMap) -> Option<&'static str> {
 }
 
 /// Whether any `Cache-Control` line contains `wanted`, which is either a name
-/// (`private`) or a name with a value (`max-age=0`).
+/// (`private`) or a name with a value (`max-age=0`). Some sites separate them
+/// with a semicolon.
 pub fn has_directive(headers: &HeaderMap, wanted: &str) -> bool {
     tokens(headers, header::CACHE_CONTROL).any(|token| {
-        let token = token.replace([' ', '"'], "");
-        token == wanted || token.split('=').next() == Some(wanted)
+        token.split(';').any(|directive| {
+            let directive = directive.replace([' ', '"'], "");
+            directive == wanted || directive.split('=').next() == Some(wanted)
+        })
     })
 }
 
@@ -735,6 +738,7 @@ mod tests {
             (&[("cache-control", "No-Store")], "no-store"),
             (&[("cache-control", "no-cache")], "no-cache"),
             (&[("cache-control", "private, max-age=300")], "private"),
+            (&[("cache-control", "private; max-age=300")], "private"),
             (&[("cache-control", "public, max-age=0")], "max-age=0"),
             (&[("cache-control", "max-age=\"0\"")], "max-age=0"),
             (&[("cache-control", "s-maxage=0")], "s-maxage=0"),
