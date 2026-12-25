@@ -19,12 +19,14 @@
 //! - An error in one file, even one of syntax, does not stop the others.
 //! - `@grant` / `@require` / `@run-at` / `@noframes` / `@version` and other
 //!   Tampermonkey extensions are intentionally **not** parsed; lines starting
-//!   with `// @<word>` we don't recognise are silently ignored, which lets the
-//!   user paste typical userscripts without us erroring out.
+//!   with `// @<word>` we don't recognise are ignored, which lets the user
+//!   paste typical userscripts without us erroring out. The log names those
+//!   that a script may rely on.
 //! - A bare `@match *` is treated as the top-frame startup fallback. It does
 //!   not match subframes; iframe rules must name the iframe URL explicitly
 //!   (glob or regex) so the default sample script does not run once per frame.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -118,6 +120,8 @@ pub(crate) struct Scripts {
     files: Vec<String>,
     /// Files that are left out, and why.
     unused: Vec<(String, Unused)>,
+    /// The other files with lines in the header that have no effect.
+    ignored: Vec<(String, Vec<String>)>,
 }
 
 /// Why a file does not run.
@@ -140,6 +144,10 @@ impl Scripts {
     pub(crate) fn log(&self) {
         for file in &self.files {
             info!(target: "hook", "[inject] loaded {file}");
+        }
+        for (file, lines) in &self.ignored {
+            let lines = lines.join(", ");
+            warn!(target: "hook", "[inject] {file} may not work: Pouch does not know {lines}");
         }
         for (file, reason) in &self.unused {
             match reason {
@@ -197,8 +205,11 @@ fn scan(folder: &Path) -> Scripts {
             _ => Unused::Mistake(e.to_string()),
         });
         match text.and_then(|text| script(&place, &text)) {
-            Ok(source) => {
+            Ok((source, ignored)) => {
                 scripts.sources.push(source);
+                if !ignored.is_empty() {
+                    scripts.ignored.push((place.clone(), ignored));
+                }
                 scripts.files.push(place);
             }
             Err(reason) => scripts.unused.push((place, reason)),
@@ -232,8 +243,8 @@ fn find_files(folder: &Path, files: &mut Vec<PathBuf>, skip: &mut impl FnMut(&Pa
 }
 
 /// What the web view runs in every document for the file `text`, which is at
-/// `place` in `inject/`.
-fn script(place: &str, text: &str) -> Result<String, Unused> {
+/// `place` in `inject/`, and the lines of its header that have no effect.
+fn script(place: &str, text: &str) -> Result<(String, Vec<String>), Unused> {
     let mut lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
     let header = Header::read(&lines)?;
     let name = header.name.unwrap_or_else(|| place.to_owned());
@@ -244,7 +255,7 @@ fn script(place: &str, text: &str) -> Result<String, Unused> {
     let source_url = format!("//# sourceURL=inject/{place}");
     lines[header.first_line] = &source_url;
     let globs: Vec<_> = header.globs.iter().flat_map(|rule| globs(rule)).collect();
-    Ok(format!(
+    let source = format!(
         "{runner}({name}, {everywhere}, {globs}, {expressions}, function () {{{code}\n}});",
         runner = RUNNER.replace('\n', ""),
         name = serde_json::json!(name),
@@ -252,7 +263,8 @@ fn script(place: &str, text: &str) -> Result<String, Unused> {
         globs = serde_json::json!(globs),
         expressions = serde_json::json!(header.expressions),
         code = lines.join("\n"),
-    ))
+    );
+    Ok((source, header.ignored))
 }
 
 /// What [`RUNNER`] compares an address with, for a `@match` line without
@@ -317,6 +329,8 @@ struct Header {
     globs: Vec<String>,
     /// The `@match` lines with `regex:`.
     expressions: Vec<String>,
+    /// Lines that mean something to Tampermonkey, one of each kind.
+    ignored: Vec<String>,
 }
 
 impl Header {
@@ -344,15 +358,27 @@ impl Header {
         let fields = lines
             .iter()
             .filter_map(|line| comment(line)?.strip_prefix('@'))
-            .filter_map(|field| field.split_once(char::is_whitespace))
-            .map(|(key, value)| (key, value.trim()))
-            .filter(|(_, value)| !value.is_empty());
+            .map(|field| field.split_once(char::is_whitespace).unwrap_or((field, "")))
+            .map(|(key, value)| (key, value.trim()));
+        let mut seen = HashSet::new();
         for (key, value) in fields {
             match (key, value.strip_prefix("regex:")) {
+                ("noframes", _) => header.ignored.push("@noframes".to_owned()),
+                _ if value.is_empty() => {}
                 ("name", _) => header.name = Some(value.to_owned()),
                 ("match", Some(pattern)) => header.expressions.push(pattern.trim().to_owned()),
                 ("match", None) if value == "*" => header.everywhere = true,
                 ("match", None) => header.globs.push(value.to_owned()),
+                ("grant", _) if value == "none" => {}
+                ("run-at", _) if value == "document-start" => {}
+                ("grant" | "run-at", _) if seen.insert(key) => {
+                    header.ignored.push(format!("@{key} {value}"));
+                }
+                ("exclude" | "exclude-match" | "include" | "require" | "resource", _)
+                    if seen.insert(key) =>
+                {
+                    header.ignored.push(format!("@{key}"));
+                }
                 _ => {}
             }
         }
@@ -399,8 +425,21 @@ mod tests {
             everywhere: false,
             globs: vec!["https://example.com/*".into()],
             expressions: vec![r"^https://(a|b)\.example\.com/".into()],
+            ignored: vec!["@noframes".into()],
         };
         assert_eq!(header(&text), Ok(wanted));
+    }
+
+    #[test]
+    fn lines_that_have_no_effect_are_named_once() {
+        let text = format!(
+            "{START}// @version 1\n// @match *\n// @require https://a.example/1.js\n\
+             // @require https://a.example/2.js\n// @grant GM_addStyle\n// @grant GM_log\n\
+             // @run-at document-idle\n// @exclude\n{END}"
+        );
+        let ignored = header(&text).expect("a header").ignored;
+        let wanted = ["@require", "@grant GM_addStyle", "@run-at document-idle"];
+        assert_eq!(ignored, wanted);
     }
 
     #[test]
@@ -477,7 +516,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn runs_at_after(before: &str, rule: &str, addresses: &[&str]) -> Vec<bool> {
         let text = format!("{START}// @match {rule}\n{END}ran = true;");
-        let script = script("a.js", &text).expect("a script");
+        let (script, _) = script("a.js", &text).expect("a script");
         let program = format!(
             "var window = {{}}, location, ran; window.top = window;
              var console = {{ error: function () {{}} }};
@@ -688,7 +727,7 @@ mod tests {
     #[test]
     fn the_code_stands_in_the_script_as_it_is() {
         let text = format!("{START}// @match https://example.com/*\n{END}run(`a\\b`) // done");
-        let script = script("my site/it's.js", &text).expect("a script");
+        let (script, _) = script("my site/it's.js", &text).expect("a script");
         let lines: Vec<&str> = script.lines().collect();
         assert!(lines[0].ends_with(
             "(\"my site/it's.js\", false, \
@@ -707,7 +746,7 @@ mod tests {
     #[test]
     fn the_lines_of_the_file_keep_their_numbers() {
         let text = format!("\u{feff}/* mine */\r\n\r\n{START}// @match *\n{END}run();");
-        let script = script("a.js", &text).expect("a script");
+        let (script, _) = script("a.js", &text).expect("a script");
         let lines: Vec<&str> = script.lines().collect();
         assert!(lines[0].ends_with("function () {/* mine */"));
         assert_eq!(lines[2], "//# sourceURL=inject/a.js");
@@ -717,7 +756,7 @@ mod tests {
     #[test]
     fn a_name_cannot_break_out_of_its_quotes() {
         let text = format!("{START}// @name a\"b\\c\n// @match *\n{END}");
-        let script = script("a.js", &text).expect("a script");
+        let (script, _) = script("a.js", &text).expect("a script");
         assert!(script.contains(r#"("a\"b\\c", true, [], [], function () {"#));
     }
 

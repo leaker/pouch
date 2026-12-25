@@ -195,7 +195,7 @@ Rules:
 - A bare `@match *` is the top-frame startup fallback only. It does not run in iframes; add an explicit iframe URL glob or regex when you want a script to run inside a frame.
 - SPA route changes do **not** re-trigger scripts. Hook the History API yourself if you need that.
 - Scripts share `window` with the page. When they start, the page has no elements yet: wait for `DOMContentLoaded`, or use a `MutationObserver`.
-- Pouch reads `@match` and `@name`. Other lines of a Tampermonkey header, such as `@exclude`, `@include`, `@require`, `@resource`, `@run-at`, `@noframes` or `@grant`, have no effect, and there are no `GM_` functions.
+- Pouch reads `@match` and `@name`. Other lines of a Tampermonkey header, such as `@exclude`, `@include`, `@require`, `@resource`, `@run-at`, `@noframes` or `@grant`, have no effect, and there are no `GM_` functions. The log file names the scripts that have such lines.
 
 A safer default than `@match *` is `@match https://*`, which skips `about:blank` and `data:` frames.
 
