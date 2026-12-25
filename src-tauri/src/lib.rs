@@ -112,27 +112,33 @@ pub fn run() {
             // The user's own scripts.
             let scripts = inject::load();
             scripts.log();
+            let unused_scripts = scripts.mistakes();
             app.manage(window::Settings::new(&cfg, scripts));
             app.manage(geometry::Memory::load());
 
             // A window for every address in the config file.
-            let mistakes = cfg.mistakes();
+            let mut mistakes = cfg.mistakes();
             for url in cfg.startup_urls {
                 if let Err(e) = window::open(app.handle(), url) {
                     tracing::error!(target: "hook", "[startup] no window: {e}");
                 }
             }
             if app.webview_windows().is_empty() {
-                match first_address(app.handle(), mistakes) {
+                match first_address(app.handle(), mistakes.take()) {
                     Some(url) => window::open(app.handle(), url)?,
                     None => {
                         tracing::info!(target: "hook", "[startup] no address to open; exiting");
                         std::process::exit(0)
                     }
                 };
-            } else if let Some(mistakes) = mistakes {
-                tauri::async_runtime::spawn(show_mistakes(app.handle().clone(), mistakes));
             }
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(mistakes) = mistakes {
+                    show_mistakes(&handle, &mistakes).await;
+                }
+                show_unused_scripts(handle, unused_scripts).await;
+            });
 
             #[cfg(target_os = "macos")]
             tauri::async_runtime::spawn(mitm::old_root::remove(app.handle().clone()));
@@ -219,7 +225,7 @@ fn first_address(app: &AppHandle, mistakes: Option<String>) -> Option<url::Url> 
 }
 
 /// Tell the user what is wrong in `hook.conf.toml`.
-async fn show_mistakes(app: AppHandle, mistakes: String) {
+async fn show_mistakes(app: &AppHandle, mistakes: &str) {
     let again = if cfg!(target_os = "macos") {
         "choose View > Reload from Config"
     } else {
@@ -227,10 +233,27 @@ async fn show_mistakes(app: AppHandle, mistakes: String) {
     };
     let message =
         format!("{mistakes}\n\nPouch uses the rest of the file. After correcting it, {again}.");
-    ask_to_open_folder(&app, "Mistakes in hook.conf.toml", &message).await;
+    ask_to_open_folder(app, "Mistakes in hook.conf.toml", &message).await;
 }
 
-/// Show a message about `hook.conf.toml` with a way to get to the file.
+/// Tell the user which files in `inject/` do not run and why, unless they have
+/// heard of all of them before.
+pub(crate) async fn show_unused_scripts(app: AppHandle, unused: Vec<String>) {
+    const TOLD: &str = "unused_scripts";
+    let told: Vec<String> = storage::get(TOLD).unwrap_or_default();
+    if unused != told {
+        storage::set(TOLD, &unused);
+    }
+    if unused.iter().any(|file| !told.contains(file)) {
+        let message = format!(
+            "{}\n\nThe other files in the folder \"inject\" are not affected.",
+            util::list(&unused)
+        );
+        ask_to_open_folder(&app, "Some scripts do not run", &message).await;
+    }
+}
+
+/// Show a message about the user's files with a way to get to them.
 async fn ask_to_open_folder(app: &AppHandle, title: &str, message: &str) {
     if dialog::ask(app, title, message, "Open Folder", "Close").await {
         if let Err(e) = util::reveal_pouch_folder() {

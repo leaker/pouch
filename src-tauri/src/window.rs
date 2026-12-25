@@ -227,6 +227,8 @@ pub(crate) fn refresh_scripts(app: &AppHandle) {
     match settings.scripts.lock() {
         Ok(mut scripts) if *scripts != new => {
             new.log();
+            let unused = new.mistakes();
+            tauri::async_runtime::spawn(crate::show_unused_scripts(app.clone(), unused));
             *scripts = new;
         }
         _ => return,

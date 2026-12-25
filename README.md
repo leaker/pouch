@@ -189,7 +189,7 @@ Rules:
 
 - **`@match`** — required. Glob form by default: `*` matches any characters, crossing `/`. As in Tampermonkey, `https://*.example.com/*` includes `example.com` itself, and `*://` is any protocol. Prefix with `regex:` to switch to a real regex (`@match regex:^https://(api|cdn)\.example\.com/`). Multiple `@match` lines are allowed; any one matching triggers the rule. If a script holds something private, such as a token, use the glob form with the whole host name: a page that is out to read your scripts can fool a regex, but not a glob.
 - **`@name`** — optional label for messages in the console.
-- **No `@match` line** → file is skipped at scan time with a warning. Comment out every `@match` to disable a script temporarily without deleting it.
+- **No `@match` line** → the file does not run, and Pouch tells you so once. Comment out every `@match` to disable a script temporarily without deleting it.
 - Scripts run at **document_start**, before the page's own JavaScript, one after another in the order of their paths. A site's Content Security Policy does not stop them. An error in one script, even a typo, never breaks the others; the inspector's console shows it.
 - A frame inside a page only runs the scripts whose `@match` lines match the frame's own address.
 - A bare `@match *` is the top-frame startup fallback only. It does not run in iframes; add an explicit iframe URL glob or regex when you want a script to run inside a frame.

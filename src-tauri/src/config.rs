@@ -147,13 +147,7 @@ impl Config {
 
     /// What the user has to correct, if anything, as a text to show.
     pub(crate) fn mistakes(&self) -> Option<String> {
-        const SHOWN: usize = 5;
-        let mut lines = self.problems.clone();
-        if lines.len() > SHOWN {
-            let more = lines.split_off(SHOWN - 1).len();
-            lines.push(format!("And {more} more."));
-        }
-        (!lines.is_empty()).then(|| lines.join("\n\n"))
+        (!self.problems.is_empty()).then(|| crate::util::list(&self.problems))
     }
 }
 
@@ -548,15 +542,5 @@ mod tests {
         let lines: Vec<_> = config.problems.iter().map(|text| &text[..6]).collect();
         assert_eq!(lines, ["Line 1", "Line 2", "Line 3", "Line 4"]);
         assert_eq!(config.mistakes().unwrap().split("\n\n").count(), 4);
-    }
-
-    #[test]
-    fn a_long_list_of_mistakes_is_cut() {
-        let file = |count| (0..count).fold(String::new(), |text, i| text + &format!("a{i} = 1\n"));
-        let shown = |count| Config::read(&file(count)).mistakes().unwrap();
-        assert_eq!(shown(5).split("\n\n").count(), 5);
-        assert!(shown(5).ends_with("Line 5, a4: Pouch has no such setting."));
-        assert_eq!(shown(40).split("\n\n").count(), 5);
-        assert!(shown(40).ends_with("\n\nAnd 36 more."));
     }
 }

@@ -95,6 +95,16 @@ pub(crate) fn now() -> u64 {
     since.map_or(0, |since| since.as_secs())
 }
 
+/// `lines` for a message box, which must not grow off the screen.
+pub(crate) fn list(lines: &[String]) -> String {
+    const SHOWN: usize = 5;
+    if lines.len() <= SHOWN {
+        return lines.join("\n\n");
+    }
+    let (shown, more) = lines.split_at(SHOWN - 1);
+    format!("{}\n\nAnd {} more.", shown.join("\n\n"), more.len())
+}
+
 /// `p` the way it reads best in the log: absolute, without `.` and `..`. The
 /// file system is not asked, so `p` need not exist, and links keep their names.
 pub(crate) fn pretty_path(p: &Path) -> PathBuf {
@@ -160,6 +170,14 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn a_long_list_is_cut() {
+        let shown = |count: usize| list(&(1..=count).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert_eq!(shown(1), "1");
+        assert_eq!(shown(5), "1\n\n2\n\n3\n\n4\n\n5");
+        assert_eq!(shown(40), "1\n\n2\n\n3\n\n4\n\nAnd 36 more.");
+    }
+
     #[test]
     fn collapses_parent_in_middle() {
         assert_eq!(

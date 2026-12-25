@@ -14,7 +14,7 @@
 //! - `@match` is glob (`*` matches anything) or `regex:<pattern>` prefix. The
 //!   two forms that everyone knows from Tampermonkey mean the same here, see
 //!   [`globs`].
-//! - Missing `@match` ⇒ skip the file with a warning (no implicit "match all").
+//! - Missing `@match` ⇒ leave the file out and say so (no implicit "match all").
 //! - Empty / missing `inject/` ⇒ no initialization script (zero overhead).
 //! - An error in one file, even one of syntax, does not stop the others.
 //! - `@grant` / `@require` / `@run-at` / `@noframes` / `@version` and other
@@ -25,6 +25,7 @@
 //!   not match subframes; iframe rules must name the iframe URL explicitly
 //!   (glob or regex) so the default sample script does not run once per frame.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, warn};
@@ -116,7 +117,22 @@ pub(crate) struct Scripts {
     /// The files they are made from.
     files: Vec<String>,
     /// Files that are left out, and why.
-    skipped: Vec<(String, String)>,
+    unused: Vec<(String, Unused)>,
+}
+
+/// Why a file does not run.
+#[derive(Debug, PartialEq)]
+enum Unused {
+    /// The user has commented out its `@match` lines.
+    SwitchedOff,
+    /// Something that the user should hear of.
+    Mistake(String),
+}
+
+impl From<&str> for Unused {
+    fn from(mistake: &str) -> Self {
+        Self::Mistake(mistake.to_owned())
+    }
 }
 
 impl Scripts {
@@ -125,9 +141,23 @@ impl Scripts {
         for file in &self.files {
             info!(target: "hook", "[inject] loaded {file}");
         }
-        for (file, reason) in &self.skipped {
-            warn!(target: "hook", "[inject] skipped {file}: {reason}");
+        for (file, reason) in &self.unused {
+            match reason {
+                Unused::SwitchedOff => info!(target: "hook", "[inject] {file} is switched off"),
+                Unused::Mistake(what) => warn!(target: "hook", "[inject] skipped {file}: {what}"),
+            }
         }
+    }
+
+    /// The files that do not run although the user may expect it.
+    pub(crate) fn mistakes(&self) -> Vec<String> {
+        let mistakes = self.unused.iter();
+        mistakes
+            .filter_map(|(file, reason)| match reason {
+                Unused::SwitchedOff => None,
+                Unused::Mistake(what) => Some(format!("{file}: {what}")),
+            })
+            .collect()
     }
 }
 
@@ -157,18 +187,21 @@ fn scan(folder: &Path) -> Scripts {
         place.display().to_string().replace('\\', "/")
     };
     find_files(folder, &mut files, &mut |path, reason| {
-        scripts.skipped.push((place(path), reason));
+        scripts.unused.push((place(path), Unused::Mistake(reason)));
     });
     files.sort();
     for file in files {
         let place = place(&file);
-        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string());
+        let text = std::fs::read_to_string(&file).map_err(|e| match e.kind() {
+            ErrorKind::InvalidData => "it is not saved as UTF-8 text".into(),
+            _ => Unused::Mistake(e.to_string()),
+        });
         match text.and_then(|text| script(&place, &text)) {
             Ok(source) => {
                 scripts.sources.push(source);
                 scripts.files.push(place);
             }
-            Err(reason) => scripts.skipped.push((place, reason)),
+            Err(reason) => scripts.unused.push((place, reason)),
         }
     }
     scripts
@@ -200,7 +233,7 @@ fn find_files(folder: &Path, files: &mut Vec<PathBuf>, skip: &mut impl FnMut(&Pa
 
 /// What the web view runs in every document for the file `text`, which is at
 /// `place` in `inject/`.
-fn script(place: &str, text: &str) -> Result<String, String> {
+fn script(place: &str, text: &str) -> Result<String, Unused> {
     let mut lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
     let header = Header::read(&lines)?;
     let name = header.name.unwrap_or_else(|| place.to_owned());
@@ -268,7 +301,7 @@ struct Header {
 }
 
 impl Header {
-    fn read(lines: &[&str]) -> Result<Self, String> {
+    fn read(lines: &[&str]) -> Result<Self, Unused> {
         /// The text of a line that is nothing but a comment.
         fn comment(line: &str) -> Option<&str> {
             line.trim().strip_prefix("//").map(str::trim_start)
@@ -288,7 +321,8 @@ impl Header {
             first_line,
             ..Self::default()
         };
-        let fields = lines[..end.unwrap_or(lines.len())]
+        let lines = &lines[..end.unwrap_or(lines.len())];
+        let fields = lines
             .iter()
             .filter_map(|line| comment(line)?.strip_prefix('@'))
             .filter_map(|field| field.split_once(char::is_whitespace))
@@ -304,7 +338,15 @@ impl Header {
             }
         }
         if !header.everywhere && header.globs.is_empty() && header.expressions.is_empty() {
-            return Err("its header has no @match line".into());
+            let mut comments = lines.iter().filter_map(|line| comment(line));
+            let switched_off = |line| comment(line).is_some_and(|line| line.starts_with("@match"));
+            return Err(if comments.clone().any(switched_off) {
+                Unused::SwitchedOff
+            } else if comments.any(|line| line.starts_with("@include")) {
+                "its header has no @match line, and Pouch does not know @include".into()
+            } else {
+                "its header has no @match line".into()
+            });
         }
         Ok(header)
     }
@@ -317,7 +359,7 @@ mod tests {
     const START: &str = "// ==UserScript==\n";
     const END: &str = "// ==/UserScript==\n";
 
-    fn header(text: &str) -> Result<Header, String> {
+    fn header(text: &str) -> Result<Header, Unused> {
         Header::read(&text.lines().collect::<Vec<_>>())
     }
 
@@ -377,11 +419,32 @@ mod tests {
             ("run();".into(), no_header),
             ("// @match https://example.com/*\n".into(), no_header),
             (format!("{START}// @name mine\n{END}"), no_match),
-            (format!("{START}// // @match *\n{END}"), no_match),
             (format!("{START}// @match\n{END}"), no_match),
         ] {
             assert_eq!(header(&text), Err(reason.into()), "{text}");
         }
+        let text = format!("{START}// @include https://example.com/*\n{END}");
+        let Err(Unused::Mistake(reason)) = header(&text) else {
+            panic!("a header without @match");
+        };
+        assert!(reason.contains("@include"), "{reason}");
+    }
+
+    #[test]
+    fn a_file_can_be_switched_off_without_a_message() {
+        for line in ["// // @match *", "//// @match https://example.com/*"] {
+            let text = format!("{START}{line}\n{END}run();");
+            assert_eq!(header(&text), Err(Unused::SwitchedOff), "{line}");
+        }
+        let unused = vec![
+            ("off.js".to_owned(), Unused::SwitchedOff),
+            ("notes.js".to_owned(), "it is empty".into()),
+        ];
+        let scripts = Scripts {
+            unused,
+            ..Scripts::default()
+        };
+        assert_eq!(scripts.mistakes(), ["notes.js: it is empty"]);
     }
 
     /// The addresses at which a file with this `@match` line runs, found out by
@@ -559,8 +622,8 @@ mod tests {
         assert!(script.contains(r#"("a\"b\\c", true, [], [], function () {"#));
     }
 
-    fn names(skipped: &[(String, String)]) -> Vec<&str> {
-        skipped.iter().map(|(name, _)| name.as_str()).collect()
+    fn names(unused: &[(String, Unused)]) -> Vec<&str> {
+        unused.iter().map(|(name, _)| name.as_str()).collect()
     }
 
     #[test]
@@ -586,7 +649,7 @@ mod tests {
         );
         assert_eq!(scripts.sources.len(), 4);
         assert!(scripts.sources[1].contains("sourceURL=inject/a/deep/c.js\n"));
-        assert_eq!(names(&scripts.skipped), ["no header.js", "not text.js"]);
+        assert_eq!(names(&scripts.unused), ["no header.js", "not text.js"]);
     }
 
     #[cfg(unix)]
@@ -603,9 +666,9 @@ mod tests {
         symlink("nowhere", inject.join("broken.js")).expect("a link");
         let scripts = scan(&inject);
         assert_eq!(scripts.files, ["linked.js"]);
-        let mut skipped = names(&scripts.skipped);
-        skipped.sort_unstable();
-        assert_eq!(skipped, ["broken.js", "up"]);
+        let mut unused = names(&scripts.unused);
+        unused.sort_unstable();
+        assert_eq!(unused, ["broken.js", "up"]);
     }
 
     #[cfg(unix)]
@@ -622,7 +685,7 @@ mod tests {
         let scripts = scan(folder.path());
         allow(0o700).expect("an open folder");
         assert_eq!(scripts.files, ["a.js"]);
-        assert_eq!(names(&scripts.skipped), ["locked"]);
+        assert_eq!(names(&scripts.unused), ["locked"]);
     }
 
     #[test]
