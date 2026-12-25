@@ -32,7 +32,7 @@ Updating:
 brew upgrade --cask pouch
 ```
 
-On first launch Pouch asks to trust a local certificate so it can view and modify HTTPS traffic for the page you load. Approve once at the system prompt and you're done — there is no second prompt on later launches.
+Versions up to 2.1.3 made your Mac trust a certificate of their own. Newer ones work without it and offer to remove it when they first start. macOS then asks for your password once.
 
 ### Windows — Scoop (recommended)
 
@@ -69,7 +69,7 @@ For users without Homebrew or Scoop, grab the latest build from the [releases pa
 
 On launch Pouch reads `hook.conf.toml` and opens every URL listed in `startup_urls` as its own window. The default config opens `https://www.leelib.com` — replace it with the site you actually want.
 
-- **macOS**: if `startup_urls` is empty Pouch pops a native prompt asking for a URL. The first time you run Pouch you'll also get a one-shot system prompt asking to trust a local certificate (so Pouch can view and modify HTTPS traffic).
+- **macOS**: if `startup_urls` is empty Pouch pops a native prompt asking for a URL.
 - **Windows**: if `startup_urls` is empty Pouch says so and offers to open the folder with the file. Add an address, then start Pouch again.
 
 Press **F12** any time to open DevTools. On macOS, the right side of the title bar carries three shortcut buttons — reveal the Pouch data folder in Finder, reload from config (`Cmd+R`), toggle DevTools (`F12`) — and `Cmd+N` opens a "new window" prompt with a URL combobox that remembers recent destinations.
@@ -205,7 +205,7 @@ brew uninstall --cask --zap pouch   # remove the app AND your data
 
 > **Warning**: `--zap` permanently deletes your inject scripts, overrides cache, and `hook.conf.toml` — everything under `~/Library/Application Support/Pouch/` plus related WebView caches. Back up your `inject/` folder first if you want to keep your work. Drop `--zap` to keep your data and reinstall later.
 
-The trusted certificate stays in your Keychain — open Keychain Access, search for "Pouch", and delete the entry manually if you want it gone.
+If you never ran a version newer than 2.1.3, a trusted certificate stays in your Keychain. Open Keychain Access, search for "Pouch Root CA", and delete it.
 
 ### Windows
 

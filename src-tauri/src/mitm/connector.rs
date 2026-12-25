@@ -26,9 +26,7 @@ use tower_service::Service;
 
 #[cfg(test)]
 use super::tests::Resolver;
-use super::MitmError;
-
-pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+use super::BoxError;
 
 /// How long a site may take to accept a connection, and again for TLS.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -48,7 +46,7 @@ pub struct Connector {
 impl Connector {
     /// `protocols` are the versions of HTTP that a site may choose from.
     /// `roots` are trusted in addition to the keychain.
-    pub fn new(roots: &[Certificate], protocols: &[&str]) -> Result<Self, MitmError> {
+    pub fn new(roots: &[Certificate], protocols: &[&str]) -> Result<Self, BoxError> {
         let mut tcp = HttpConnector::new_with_resolver(Resolver::new());
         tcp.enforce_http(false);
         tcp.set_nodelay(true);
@@ -58,12 +56,10 @@ impl Connector {
         tcp.set_keepalive_interval(Some(Duration::from_secs(10)));
         tcp.set_keepalive_retries(Some(3));
 
-        let system = system_tls(roots, protocols).map_err(|e| MitmError::Build(e.to_string()))?;
-        let rustls = rustls_tls(roots, protocols).map_err(|e| MitmError::Build(e.to_string()))?;
         Ok(Self {
             tcp,
-            system,
-            rustls,
+            system: system_tls(roots, protocols)?,
+            rustls: rustls_tls(roots, protocols)?,
         })
     }
 

@@ -1,83 +1,58 @@
-//! Local HTTPS MITM proxy (macOS only). Generates and persists a self-signed
-//! root CA, prompts the user once to trust it via NSAlert, and routes the
-//! WKWebView through `127.0.0.1:<auto-port>` via Tauri's `macos-proxy` feature.
+//! The local proxy that shows pages the files in `overrides/` (macOS only).
 //!
-//! [`proxy`] faces the web views, [`sites`] the internet, and [`handler`]
-//! decides between a file and the site.
+//! The web views send everything through `127.0.0.1:<port>`, by Tauri's
+//! `macos-proxy` feature. [`proxy`] faces them, [`sites`] the internet, and
+//! [`handler`] decides between a file and the site.
 //!
-//! Windows uses WebView2's `WebResourceRequested` API natively (see
-//! `hook/platform/windows.rs`) so we never need a proxy there. Module
-//! visibility is gated by the `#[cfg(target_os = "macos")] mod mitm;`
-//! declaration in `lib.rs`; no inner cfg attribute is needed here.
+//! Windows needs no proxy: WebView2 has events for all of this (see
+//! `hook/platform/windows.rs`).
 
-mod ca;
 mod connector;
 mod copy;
 mod handler;
+mod identity;
 mod network;
+pub mod old_root;
 mod proxy;
 mod sites;
 #[cfg(test)]
 mod tests;
-mod trust;
 mod web_view_cache;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
-use thiserror::Error;
 use tokio::runtime::Runtime;
+use tokio_rustls::rustls::pki_types::CertificateDer;
 
 use crate::cache_store::Cache;
 
-#[derive(Debug, Error)]
-pub enum MitmError {
-    #[error("CA error: {0}")]
-    Ca(String),
-    #[error("proxy bind failed: {0}")]
-    Bind(String),
-    #[error("proxy build failed: {0}")]
-    Build(String),
-    #[error("CA trust error: {0}")]
-    Trust(String),
-}
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Set on successful [`start`] so other modules (the webview builder) can
 /// ask "what port did the proxy bind to?" without re-running startup.
 static PROXY_PORT: OnceLock<u16> = OnceLock::new();
 
+/// What the proxy shows to the web views.
+static CERTIFICATE: OnceLock<CertificateDer> = OnceLock::new();
+
 /// Dedicated multi-thread runtime for the proxy. Separate from Tauri's runtime,
 /// so nothing that happens there slows pages down.
 static MITM_RT: OnceLock<Runtime> = OnceLock::new();
 
-/// Start the proxy: load (or generate) the persistent CA, listen on a free
-/// port of `127.0.0.1`, and serve it from a runtime of its own. Returns the
-/// port.
-///
-/// Idempotent: subsequent calls return the cached port.
-pub fn start(cache: Cache) -> Result<u16, MitmError> {
-    if let Some(&port) = PROXY_PORT.get() {
-        return Ok(port);
-    }
-
+/// Start the proxy on a free port of `127.0.0.1`, in a runtime of its own.
+pub fn start(cache: Cache) -> Result<(), BoxError> {
     allow_many_open_files();
     remove_old_list();
 
-    let certificates = Arc::new(ca::load_or_create_authority()?);
-    let sites = sites::Sites::new(&[])?;
-    let proxy = Arc::new(proxy::Proxy::new(certificates, sites, cache));
+    let identity = identity::Identity::new()?;
+    let proxy = proxy::Proxy::new(&identity, sites::Sites::new(&[])?, cache);
 
-    // Bind synchronously via std so we can read `local_addr()` and return the
-    // port to the caller before any async work starts.
-    let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .map_err(|e| MitmError::Bind(e.to_string()))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| MitmError::Bind(format!("set_nonblocking: {e}")))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| MitmError::Bind(format!("local_addr: {e}")))?
-        .port();
+    // Listening does not wait for the runtime, so that the port is known before
+    // the first window opens.
+    let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
 
     let rt = MITM_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -88,14 +63,18 @@ pub fn start(cache: Cache) -> Result<u16, MitmError> {
     });
     // Handing the socket to tokio only works inside of its runtime.
     let _enter = rt.enter();
-    let listener = tokio::net::TcpListener::from_std(listener)
-        .map_err(|e| MitmError::Bind(format!("TcpListener::from_std: {e}")))?;
-    rt.spawn(proxy.run(listener));
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    rt.spawn(Arc::new(proxy).run(listener));
 
+    let _ = CERTIFICATE.set(identity.certificate);
     let _ = PROXY_PORT.set(port);
     tracing::info!(target: "hook", "[mitm] listening on 127.0.0.1:{port}");
+    Ok(())
+}
 
-    Ok(port)
+/// Whether a server that shows this certificate is the proxy.
+pub fn is_own_certificate(der: &[u8]) -> bool {
+    CERTIFICATE.get().is_some_and(|own| **own == *der)
 }
 
 /// Every connection of a page takes two sockets here, and apps that the Finder
@@ -230,62 +209,4 @@ pub fn empty_outdated_web_view_cache() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         web_view_cache::empty_if_outdated(POUCH_DATA_STORE_ID, mtm);
     }
-}
-
-/// Ensure the persistent Pouch CA is trusted by macOS for SSL.
-/// Called once during `lib.rs::setup` *after* [`start`] has materialised the
-/// CA on disk. Flow:
-///
-/// 1. `security verify-cert -p ssl` — already trusted? return `Ok` and move on.
-/// 2. Not trusted → modal NSAlert ("Install Pouch Root Certificate" /
-///    "Cancel and Quit"). Cancel returns `Err(MitmError::Trust)` and the
-///    caller decides whether to bail.
-/// 3. User clicked "Install Now" → `security add-trusted-cert -k login` (the
-///    OS pops the password dialog). Non-zero exit (including user-cancel of
-///    the password dialog) returns `Err(MitmError::Trust)`.
-/// 4. Re-run `verify-cert` — still not trusted (e.g. user denied trust in
-///    the System Roots dialog) → `Err(MitmError::Trust)`. Otherwise `Ok`.
-///
-/// Must be invoked on the AppKit main thread (the Tauri `setup` callback
-/// runs there). Blocks the setup callback for the duration of the modal +
-/// the OS authorization prompt; the proxy task already running on the
-/// dedicated `mitm-tokio` runtime is unaffected and just sits idle until
-/// the first webview request arrives post-trust.
-///
-/// macOS-only — gated by the module's `#[cfg(target_os = "macos")]` in
-/// `lib.rs`, no inner cfg needed.
-pub fn ensure_ca_trusted() -> Result<(), MitmError> {
-    let ca_pem = ca::ca_pem_path()
-        .ok_or_else(|| MitmError::Trust("ca_pem_path unavailable ($HOME unset?)".into()))?;
-
-    if trust::check_trust(&ca_pem) == trust::TrustState::Trusted {
-        tracing::info!(target: "hook", "[mitm] CA already trusted");
-        return Ok(());
-    }
-
-    tracing::info!(target: "hook", "[mitm] CA not trusted, prompting user");
-    match trust::show_install_prompt() {
-        trust::UserChoice::Install => {
-            tracing::info!(target: "hook", "[mitm] user chose Install Now");
-            trust::install_to_login_keychain(&ca_pem)
-                .map_err(|e| MitmError::Trust(format!("install failed: {e}")))?;
-
-            if trust::check_trust(&ca_pem) != trust::TrustState::Trusted {
-                return Err(MitmError::Trust(
-                    "install reported success but verify-cert still fails".into(),
-                ));
-            }
-            tracing::info!(target: "hook", "[mitm] CA installed and trusted");
-            Ok(())
-        }
-        trust::UserChoice::Cancel => Err(MitmError::Trust("user cancelled CA install".into())),
-    }
-}
-
-/// Show a final NSAlert explaining why Pouch is exiting, after
-/// [`ensure_ca_trusted`] returned `Err`. Thin re-export of
-/// [`trust::show_quit_explanation`] so `lib.rs` doesn't need to know the
-/// trust submodule exists.
-pub fn show_trust_quit_alert(reason: &str) {
-    trust::show_quit_explanation(reason);
 }

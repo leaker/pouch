@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
@@ -18,22 +18,26 @@ use hyper::service::service_fn;
 use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
-use tokio_rustls::rustls::crypto::aws_lc_rs;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::crypto::{self, aws_lc_rs};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use tokio_rustls::rustls::version::TLS13;
 use tokio_rustls::rustls::{
-    ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion, ALL_VERSIONS,
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, ServerConfig, SignatureScheme,
+    SupportedProtocolVersion, ALL_VERSIONS,
 };
 use tokio_rustls::{client, server, TlsAcceptor, TlsConnector};
 use tower_service::Service;
 
-use super::ca::{generate_self_signed_ca, Authority};
+use super::identity::Identity;
 use super::proxy::Proxy;
 use super::sites::{empty, full, Body, Sites};
 use crate::cache_store::{Cache, Stored};
@@ -65,21 +69,34 @@ impl Service<Name> for Resolver {
 
 static ONLY_TLS_1_3: &[&SupportedProtocolVersion] = &[&TLS13];
 
-/// Someone who vouches for certificates.
+/// Someone who vouches for sites that call themselves site.test.
 struct Root {
-    certificate: String,
-    authority: Arc<Authority>,
-    /// Of TLS, for the sites.
+    certificate: CertificateDer<'static>,
+    site: CertificateDer<'static>,
+    key: Vec<u8>,
+    /// The versions of TLS that they speak.
     versions: &'static [&'static SupportedProtocolVersion],
 }
 
 impl Root {
     fn new() -> Self {
-        let (certificate, key) = generate_self_signed_ca().unwrap();
-        let authority = Arc::new(Authority::new(&certificate, &key).unwrap());
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap().into();
+        let root = Issuer::new(params, key);
+
+        let mut params = CertificateParams::new(["site.test".to_string()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        // macOS trusts none that are valid for more than 825 days.
+        let day = Duration::from_secs(60 * 60 * 24);
+        params.not_before = (SystemTime::now() - day).into();
+        params.not_after = (SystemTime::now() + day).into();
+        let key = KeyPair::generate().unwrap();
         Self {
             certificate,
-            authority,
+            site: params.signed_by(&key, &root).unwrap().into(),
+            key: key.serialize_der(),
             versions: ALL_VERSIONS,
         }
     }
@@ -92,13 +109,14 @@ impl Root {
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let certificate = self.authority.server_config("site.test").unwrap();
+        let key = PrivatePkcs8KeyDer::from(self.key.clone());
         let crypto = Arc::new(aws_lc_rs::default_provider());
         let mut config = ServerConfig::builder_with_provider(crypto)
             .with_protocol_versions(self.versions)
             .unwrap()
             .with_no_client_auth()
-            .with_cert_resolver(Arc::clone(&certificate.cert_resolver));
+            .with_single_cert(vec![self.site.clone()], key.into())
+            .unwrap();
         config.alpn_protocols = protocols
             .iter()
             .map(|name| name.as_bytes().into())
@@ -145,12 +163,58 @@ where
     let _ = server.serve_connection(TokioIo::new(stream), service).await;
 }
 
+/// Accepts this certificate and no other, like the web views.
+#[derive(Debug)]
+struct Only(CertificateDer<'static>);
+
+impl ServerCertVerifier for Only {
+    fn verify_server_cert(
+        &self,
+        certificate: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        if *certificate == self.0 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(CertificateError::UnknownIssuer.into())
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let algorithms = aws_lc_rs::default_provider().signature_verification_algorithms;
+        crypto::verify_tls12_signature(message, certificate, signature, &algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let algorithms = aws_lc_rs::default_provider().signature_verification_algorithms;
+        crypto::verify_tls13_signature(message, certificate, signature, &algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        let algorithms = aws_lc_rs::default_provider().signature_verification_algorithms;
+        algorithms.supported_schemes()
+    }
+}
+
 /// A running proxy, a folder for its files, and what a page needs to use it.
 struct World {
     proxy: SocketAddr,
+    certificate: CertificateDer<'static>,
     cache: Cache,
     _folder: TempDir,
-    ours: Root,
     theirs: Root,
 }
 
@@ -160,21 +224,21 @@ impl World {
             .with_test_writer()
             .with_env_filter("hook=warn")
             .try_init();
-        let (ours, theirs) = (Root::new(), Root::new());
+        let theirs = Root::new();
         let folder = tempfile::tempdir().unwrap();
         let cache = Cache::at(folder.path());
-        let root = native_tls::Certificate::from_pem(theirs.certificate.as_bytes()).unwrap();
+        let root = native_tls::Certificate::from_der(&theirs.certificate).unwrap();
         let sites = Sites::new(&[root]).unwrap();
-        let proxy = Proxy::new(Arc::clone(&ours.authority), sites, cache.clone());
-        let proxy = Arc::new(proxy);
+        let identity = Identity::new().unwrap();
+        let proxy = Arc::new(Proxy::new(&identity, sites, cache.clone()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(proxy.run(listener));
         Self {
             proxy: address,
+            certificate: identity.certificate,
             cache,
             _folder: folder,
-            ours,
             theirs,
         }
     }
@@ -188,37 +252,25 @@ impl World {
         stream
     }
 
-    /// Connect to a site as a page would, and insist on a certificate of `root`.
-    async fn secure_tunnel(
-        &self,
-        site: &str,
-        protocols: &[&str],
-        root: &Root,
-    ) -> std::io::Result<client::TlsStream<TcpStream>> {
-        let mut roots = RootCertStore::empty();
-        roots
-            .add(CertificateDer::from_pem_slice(root.certificate.as_bytes()).unwrap())
-            .unwrap();
+    /// Connect to a site as a page would.
+    async fn secure_tunnel(&self, site: &str, protocol: &str) -> client::TlsStream<TcpStream> {
         let crypto = Arc::new(aws_lc_rs::default_provider());
         let mut config = ClientConfig::builder_with_provider(crypto)
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_root_certificates(roots)
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Only(self.certificate.clone())))
             .with_no_client_auth();
-        config.alpn_protocols = protocols
-            .iter()
-            .map(|name| name.as_bytes().into())
-            .collect();
+        config.alpn_protocols = vec![protocol.into()];
         let name = site.rsplit_once(':').unwrap().0.to_string();
         let name = ServerName::try_from(name).unwrap();
         let stream = self.tunnel(site).await;
         let connector = TlsConnector::from(Arc::new(config));
-        connector.connect(name, stream).await
+        connector.connect(name, stream).await.unwrap()
     }
 
     async fn page(&self, site: &str, protocol: &str) -> Page {
-        let stream = self.secure_tunnel(site, &[protocol], &self.ours).await;
-        let stream = stream.unwrap();
+        let stream = self.secure_tunnel(site, protocol).await;
         assert_eq!(
             stream.get_ref().1.alpn_protocol(),
             Some(protocol.as_bytes())
@@ -625,12 +677,8 @@ async fn websockets_are_up_to_page_and_site() {
              Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
         )
     };
-    let tunnel = async || {
-        let tunnel = world.secure_tunnel(&site, &["http/1.1"], &world.ours).await;
-        tunnel.unwrap()
-    };
     within(20, async {
-        let mut socket = tunnel().await;
+        let mut socket = world.secure_tunnel(&site, "http/1.1").await;
         socket.write_all(request("/chat").as_bytes()).await.unwrap();
         let answer = read_head(&mut socket).await;
         assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
@@ -644,7 +692,7 @@ async fn websockets_are_up_to_page_and_site() {
         let _ = socket.read_to_end(&mut messages).await;
         assert_eq!(messages, b"hello world");
 
-        let mut socket = tunnel().await;
+        let mut socket = world.secure_tunnel(&site, "http/1.1").await;
         socket
             .write_all(request("/refused").as_bytes())
             .await
@@ -699,25 +747,6 @@ async fn certificates_have_to_be_right() {
     }
 }
 
-/// macOS itself knows the certificates of some sites.
-#[tokio::test]
-async fn refused_certificates_are_not_shown_again() {
-    let world = World::new().await;
-    let answer = |_| async { Response::new(full("answer")) };
-    let port = world.theirs.answering(&["h2"], answer).await;
-    let (site, other) = (format!("site.test:{port}"), format!("other.test:{port}"));
-    let real = async || world.secure_tunnel(&site, &["h2"], &world.theirs).await;
-    within(20, async {
-        assert!(real().await.is_err());
-        while real().await.is_err() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        // Only there.
-        world.page(&other, "h2").await;
-    })
-    .await;
-}
-
 /// Web views use the same connection for all kinds of requests.
 #[tokio::test]
 async fn files_answer_after_other_requests() {
@@ -758,10 +787,10 @@ async fn files_answer_after_other_requests() {
 }
 
 #[tokio::test]
-async fn addresses_have_certificates_too() {
+async fn a_site_may_be_down() {
     let world = World::new().await;
-    let mut page = within(20, world.page("127.0.0.1:1", "h2")).await;
     // Nothing listens there.
+    let mut page = within(20, world.page("127.0.0.1:1", "h2")).await;
     let (status, _) = within(20, page.get("/")).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
 }

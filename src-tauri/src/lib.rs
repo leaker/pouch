@@ -1,9 +1,9 @@
 //! Pouch — library entry point.
 //!
 //! [`run`] sets everything up in this order: user data, `hook.conf.toml`, the
-//! proxy and its certificate (macOS), the `inject/` rules, and then one window
-//! per startup address (see [`window`]). There is no front-end of our own:
-//! every window goes straight to a website.
+//! proxy (macOS), the `inject/` rules, and then one window per startup address
+//! (see [`window`]). There is no front-end of our own: every window goes
+//! straight to a website.
 //!
 //! Requests are intercepted by the proxy on macOS (`mitm`) and by a WebView2
 //! handler on Windows ([`hook::platform`]).
@@ -13,6 +13,8 @@ mod address;
 mod alert;
 pub mod bootstrap;
 pub mod cache_store;
+#[cfg(target_os = "macos")]
+mod challenge;
 mod config;
 pub mod dialog;
 #[cfg(target_os = "macos")]
@@ -318,30 +320,12 @@ pub fn run() {
             );
             let cache = cache_store::Cache::open();
 
-            // 1b. MITM proxy (macOS only). Started before any webview is
-            //    built so `proxy_port()` is available when we apply the
-            //    proxy to the WebviewWindowBuilder below. The proxy now
-            //    handles every macOS network interception responsibility
-            //    (cache_store / ignore_filter / cookie / POST body / wss);
-            //    the legacy NSURLProtocol path has been removed.
-            //
-            // 1c. CA-trust gate (macOS only). After `start()` has
-            //    materialised the CA on disk, prompt the user via NSAlert
-            //    if it isn't yet trusted by the login keychain and shell out
-            //    to `security add-trusted-cert` on consent. On user-decline
-            //    or install failure we show one final explanation alert and
-            //    exit — mirroring the existing "no startup URL → exit"
-            //    branches below; we use `process::exit(1)` (non-zero) so
-            //    the user / launcher can distinguish trust-required from
-            //    plain user-cancel.
+            // 1b. The proxy (macOS only). Windows get its port when they are
+            //     built.
             #[cfg(target_os = "macos")]
             {
                 if let Err(e) = mitm::start(cache) {
                     tracing::error!(target: "hook", "[mitm] start failed: {e}");
-                } else if let Err(e) = mitm::ensure_ca_trusted() {
-                    tracing::error!(target: "hook", "[mitm] CA trust required: {e}");
-                    mitm::show_trust_quit_alert(&e.to_string());
-                    std::process::exit(1);
                 }
                 mitm::empty_outdated_web_view_cache();
             }
@@ -379,6 +363,9 @@ pub fn run() {
                     }
                 };
             }
+
+            #[cfg(target_os = "macos")]
+            tauri::async_runtime::spawn(mitm::old_root::remove(app.handle().clone()));
 
             // 4. Silent update check ~5s after startup, then every 24h
             //    while the app is running. The initial 5-second sleep

@@ -18,12 +18,12 @@ use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSData, NSDistributedNotificationCenter, NSError,
     NSHTTPURLResponse, NSObject, NSObjectProtocol, NSProgress, NSProgressReporting, NSString,
-    NSTimer, NSURLErrorCancelled, NSURLResponse, NSURL,
+    NSTimer, NSURLAuthenticationChallenge, NSURLErrorCancelled, NSURLResponse, NSURL,
 };
 use objc2_web_kit::{WKDownload, WKDownloadDelegate, WKWebView};
 use tauri::{AppHandle, Manager};
 
-use crate::{alert, dialog, objc, titlebar, window};
+use crate::{alert, challenge, dialog, objc, titlebar, window};
 
 /// How often the titlebars are brought up to date, in seconds.
 const REFRESH: f64 = 0.5;
@@ -50,10 +50,16 @@ pub(crate) fn take_over(app: &AppHandle, view: &WKWebView) {
             sel!(webView:navigationAction:didBecomeDownload:),
             sel!(webView:navigationResponse:didBecomeDownload:),
         ] {
-            // SAFETY: the two differ only in the class of an object that the
-            // function does not use.
+            // SAFETY: the function has the signature of the protocol's methods,
+            // which differ only in the class of an object that it does not use,
+            // and the type string says the same.
             unsafe {
-                objc::replace_method(delegate.class(), selector, became_download as *const ());
+                objc::set_method(
+                    delegate.class(),
+                    selector,
+                    became_download as *const (),
+                    c"v@:@@@",
+                );
             }
         }
     }
@@ -184,6 +190,16 @@ define_class!(
             answer.call((url.as_deref().map_or(std::ptr::null_mut(), |url| {
                 std::ptr::from_ref(url).cast_mut()
             }),));
+        }
+
+        #[unsafe(method(download:didReceiveAuthenticationChallenge:completionHandler:))]
+        fn did_receive_challenge(
+            &self,
+            _: &WKDownload,
+            challenge: &NSURLAuthenticationChallenge,
+            done: &challenge::Answer,
+        ) {
+            challenge::answer(challenge, done);
         }
 
         #[unsafe(method(downloadDidFinish:))]

@@ -1,9 +1,9 @@
 //! Changes the Objective-C classes of wry and tao at run time, where their
-//! delegates leave something out.
+//! delegates leave something out or do it differently.
 
 use std::ffi::CStr;
 
-use objc2::ffi::class_addMethod;
+use objc2::ffi::{class_addMethod, class_replaceMethod};
 use objc2::runtime::{AnyClass, Imp, Sel};
 
 /// Add a method unless `class` already has it.
@@ -28,18 +28,20 @@ pub(crate) unsafe fn add_method(
     }
 }
 
-/// Put `function` in the place of a method that `class` has.
+/// Give `class` a method, in the place of the one that it may have.
 ///
 /// # Safety
 ///
-/// `function` must be an `extern "C-unwind"` function whose arguments are what
-/// `selector` is called with.
-pub(crate) unsafe fn replace_method(class: &AnyClass, selector: Sel, function: *const ()) {
-    let Some(method) = class.instance_method(selector) else {
-        tracing::warn!(target: "hook", "[objc] {} has no {selector}", class.name().to_string_lossy());
-        return;
-    };
-    // SAFETY: a function pointer with the method's signature, as the caller
-    // promises.
-    unsafe { method.set_implementation(std::mem::transmute::<*const (), Imp>(function)) };
+/// As for [`add_method`].
+pub(crate) unsafe fn set_method(
+    class: &AnyClass,
+    selector: Sel,
+    function: *const (),
+    types: &CStr,
+) {
+    // SAFETY: a function pointer, as the caller promises.
+    let implementation = unsafe { std::mem::transmute::<*const (), Imp>(function) };
+    let class = std::ptr::from_ref(class).cast_mut();
+    // SAFETY: a registered class; the runtime does its own locking.
+    unsafe { class_replaceMethod(class, selector, implementation, types.as_ptr()) };
 }

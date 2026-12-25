@@ -1,9 +1,10 @@
 //! What wry leaves out of its macOS web view.
 //!
 //! [`complete`] fills the gaps in wry's own Objective-C classes at run time,
-//! so every window gets them. Each one stops doing anything once wry has its
-//! own version:
+//! so every window gets them:
 //!
+//! - **The proxy's certificate.** Only the navigation delegate can have WebKit
+//!   accept it. See [`crate::challenge`].
 //! - **Page dialogs.** wry's UI delegate has none, so `alert()` shows nothing,
 //!   `confirm()` is always false and `prompt()` always null.
 //! - **`window.close()` and `window.focus()`.** The same delegate ignores them.
@@ -33,7 +34,7 @@ use objc2_foundation::{ns_string, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::{WKFrameInfo, WKWebView};
 use tauri::{Manager, WebviewWindow};
 
-use crate::{alert, downloads, objc};
+use crate::{alert, challenge, downloads, objc};
 
 /// Fill the gaps. Call it for every new window: the first call changes the
 /// classes, which later windows share.
@@ -45,6 +46,7 @@ pub(crate) fn complete(window: &WebviewWindow) -> tauri::Result<()> {
             // SAFETY: `inner()` is this window's live WKWebView, and Tauri
             // runs the closure on the main thread.
             let view = unsafe { &*webview.inner().cast::<WKWebView>() };
+            complete_navigation_delegate(view);
             complete_ui_delegate(view);
             use_webkit_drag_handling(view);
             downloads::take_over(&app, view);
@@ -52,7 +54,27 @@ pub(crate) fn complete(window: &WebviewWindow) -> tauri::Result<()> {
     })
 }
 
-/// Give wry's UI delegate the methods it lacks.
+/// Without this, the proxy could not answer for any https site.
+fn complete_navigation_delegate(view: &WKWebView) {
+    // SAFETY: read and set back on the main thread. The function has the
+    // signature of the protocol's method, and the type string says the same.
+    unsafe {
+        let Some(delegate) = view.navigationDelegate() else {
+            return;
+        };
+        let object: &AnyObject = (*delegate).as_ref();
+        objc::set_method(
+            object.class(),
+            sel!(webView:didReceiveAuthenticationChallenge:completionHandler:),
+            challenge::from_page as *const (),
+            c"v@:@@@?",
+        );
+        // WebKit asks a delegate what it implements only when it is set.
+        view.setNavigationDelegate(Some(&delegate));
+    }
+}
+
+/// Give wry's UI delegate the methods it lacks, unless it has its own by now.
 fn complete_ui_delegate(view: &WKWebView) {
     // SAFETY: read and set back on the main thread.
     let Some(delegate) = (unsafe { view.UIDelegate() }) else {

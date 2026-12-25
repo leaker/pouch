@@ -18,9 +18,9 @@ use native_tls::Certificate;
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::connector::{BoxError, Connector};
+use super::connector::Connector;
 use super::network::Network;
-use super::MitmError;
+use super::BoxError;
 
 pub type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
@@ -54,7 +54,7 @@ pub struct Sites {
 
 impl Sites {
     /// `roots` are trusted in addition to the keychain.
-    pub fn new(roots: &[Certificate]) -> Result<Self, MitmError> {
+    pub fn new(roots: &[Certificate]) -> Result<Self, BoxError> {
         let connector = Connector::new(roots, &["h2", "http/1.1"])?;
         let mut client = Client::builder(TokioExecutor::new());
         client

@@ -370,12 +370,14 @@ fn hide_toolbar_in_fullscreen(window: &NSWindow) {
         return;
     };
     let delegate: &AnyObject = (*delegate).as_ref();
-    // SAFETY: the function has the signature of the protocol's method.
+    // SAFETY: the function has the signature of the protocol's method, and the
+    // type string says the same.
     unsafe {
-        crate::objc::replace_method(
+        crate::objc::set_method(
             delegate.class(),
             sel!(window:willUseFullScreenPresentationOptions:),
             options as *const (),
+            c"Q@:@Q",
         );
     }
 }
