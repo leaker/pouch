@@ -34,14 +34,43 @@ use crate::util::{pretty_path, user_data_path, UserDataKind};
 /// A popup begins as an empty document, `about:blank`. A bare `@match *` waits
 /// there for the page, see [`NEXT_DOCUMENT`]; the window can be the same for
 /// both, and the file would run in it twice.
-const RUNNER: &str = r#"(function (name, everywhere, patterns, run) {
-  function matches(pattern) {
-    try { return new RegExp(pattern).test(location.href); }
-    catch (e) { console.error('[hook-inject] "' + name + '": bad regular expression', pattern, e); }
+///
+/// A page that opens a popup or a frame of its own site can change the built-in
+/// functions there before this runs, and it must not get hold of files that are
+/// for other sites. So:
+/// - Addresses are compared with a glob without calling any function, and
+///   `location.href` cannot be changed.
+/// - The code is strict. A function that it calls could otherwise reach the
+///   caller and its arguments, and with them the text of the file.
+///
+/// Regular expressions need the built-in functions. A page that replaces them
+/// can make a file with `regex:` run.
+const RUNNER: &str = r#"(function (name, everywhere, globs, expressions, run) {
+  'use strict';
+  var Expression = RegExp, exec = Expression.prototype.exec, apply = Reflect.apply;
+  function fits(glob, text) {
+    var g = 0, t = 0, star = -1, taken = 0;
+    while (t < text.length) {
+      if (g < glob.length && glob[g] === '*') { star = g++; taken = t; }
+      else if (g < glob.length && glob[g] === text[t]) { g++; t++; }
+      else if (star >= 0) { g = star + 1; t = ++taken; }
+      else return false;
+    }
+    while (g < glob.length && glob[g] === '*') g++;
+    return g === glob.length;
+  }
+  function matches() {
+    var address = location.href, i;
+    if (everywhere && window === window.top && !(window.opener && address === 'about:blank')) return true;
+    for (i = 0; i < globs.length; i++) if (fits(globs[i], address)) return true;
+    for (i = 0; i < expressions.length; i++) {
+      try { if (apply(exec, new Expression(expressions[i]), [address])) return true; }
+      catch (e) { console.error('[hook-inject] "' + name + '": bad regular expression', expressions[i], e); }
+    }
+    return false;
   }
   function start() {
-    var empty = window.opener && location.href === 'about:blank';
-    if (!(everywhere && window === window.top && !empty) && !patterns.some(matches)) return;
+    if (!matches()) return;
     try { run(); }
     catch (e) { console.error('[hook-inject] "' + name + '" failed:', e); }
   }
@@ -153,11 +182,12 @@ fn script(place: &str, text: &str) -> Result<String, String> {
     let source_url = format!("//# sourceURL=inject/{place}");
     lines[header.first_line] = &source_url;
     Ok(format!(
-        "{runner}({name}, {everywhere}, {patterns}, function () {{{code}\n}});",
+        "{runner}({name}, {everywhere}, {globs}, {expressions}, function () {{{code}\n}});",
         runner = RUNNER.replace('\n', ""),
         name = serde_json::json!(name),
         everywhere = header.everywhere,
-        patterns = serde_json::json!(header.patterns),
+        globs = serde_json::json!(header.globs),
+        expressions = serde_json::json!(header.expressions),
         code = lines.join("\n"),
     ))
 }
@@ -170,8 +200,10 @@ struct Header {
     name: Option<String>,
     /// There is a bare `@match *`.
     everywhere: bool,
-    /// The other `@match` lines as regular expressions.
-    patterns: Vec<String>,
+    /// The other `@match` lines, in which `*` stands for anything.
+    globs: Vec<String>,
+    /// The `@match` lines with `regex:`.
+    expressions: Vec<String>,
 }
 
 impl Header {
@@ -204,22 +236,17 @@ impl Header {
         for (key, value) in fields {
             match (key, value.strip_prefix("regex:")) {
                 ("name", _) => header.name = Some(value.to_owned()),
-                ("match", Some(pattern)) => header.patterns.push(pattern.trim().to_owned()),
+                ("match", Some(pattern)) => header.expressions.push(pattern.trim().to_owned()),
                 ("match", None) if value == "*" => header.everywhere = true,
-                ("match", None) => header.patterns.push(glob(value)),
+                ("match", None) => header.globs.push(value.to_owned()),
                 _ => {}
             }
         }
-        if !header.everywhere && header.patterns.is_empty() {
+        if !header.everywhere && header.globs.is_empty() && header.expressions.is_empty() {
             return Err("its header has no @match line".into());
         }
         Ok(header)
     }
-}
-
-/// A regular expression for a whole address in which `*` stands for anything.
-fn glob(pattern: &str) -> String {
-    format!("^{}$", regex::escape(pattern).replace(r"\*", ".*"))
 }
 
 #[cfg(test)]
@@ -233,8 +260,8 @@ mod tests {
         Header::read(&text.lines().collect::<Vec<_>>())
     }
 
-    fn patterns(text: &str) -> Vec<String> {
-        header(text).expect("a header").patterns
+    fn globs(text: &str) -> Vec<String> {
+        header(text).expect("a header").globs
     }
 
     #[test]
@@ -248,10 +275,8 @@ mod tests {
             first_line: 0,
             name: Some("my script".into()),
             everywhere: false,
-            patterns: vec![
-                glob("https://example.com/*"),
-                r"^https://(a|b)\.example\.com/".into(),
-            ],
+            globs: vec!["https://example.com/*".into()],
+            expressions: vec![r"^https://(a|b)\.example\.com/".into()],
         };
         assert_eq!(header(&text), Ok(wanted));
     }
@@ -262,25 +287,25 @@ mod tests {
                     // ==/UserScript== \r\n// @match https://other.example/*\r\n";
         let header = header(text).expect("a header");
         assert_eq!(header.name.as_deref(), Some("mine"));
-        assert_eq!(header.patterns, [glob("https://example.com/*")]);
+        assert_eq!(header.globs, ["https://example.com/*"]);
     }
 
     #[test]
     fn comments_in_the_code_are_not_part_of_the_header() {
         let line = "// @match https://example.com/*\n";
         let other = "// @match https://other.example/*\n";
-        let wanted = [glob("https://example.com/*")];
-        assert_eq!(patterns(&format!("{START}{line}{END}{other}")), wanted);
+        let wanted = ["https://example.com/*"];
+        assert_eq!(globs(&format!("{START}{line}{END}{other}")), wanted);
         // Without the closing line.
         let text = format!("{START}{line}\nrun();\n{other}");
-        assert_eq!(patterns(&text), wanted);
+        assert_eq!(globs(&text), wanted);
     }
 
     #[test]
     fn a_star_alone_means_every_page_but_no_frame() {
         let header = header(&format!("{START}// @match *\n{END}")).expect("a header");
         assert!(header.everywhere);
-        assert!(header.patterns.is_empty());
+        assert!(header.globs.is_empty() && header.expressions.is_empty());
     }
 
     #[test]
@@ -298,23 +323,108 @@ mod tests {
         }
     }
 
+    /// The addresses at which a file with this `@match` line runs, found out by
+    /// running its script.
+    #[cfg(target_os = "macos")]
+    fn runs_at(rule: &str, addresses: &[&str]) -> Vec<bool> {
+        runs_at_after("", rule, addresses)
+    }
+
+    /// The same in a window where a page has run the code `before`.
+    #[cfg(target_os = "macos")]
+    fn runs_at_after(before: &str, rule: &str, addresses: &[&str]) -> Vec<bool> {
+        let text = format!("{START}// @match {rule}\n{END}ran = true;");
+        let script = script("a.js", &text).expect("a script");
+        let program = format!(
+            "var window = {{}}, location, ran; window.top = window;
+             var console = {{ error: function () {{}} }};
+             function addEventListener() {{}}
+             {before}
+             JSON.stringify({addresses}.map(function (href) {{
+               ran = false; location = {{ href: href }};
+               {script}
+               return ran;
+             }}));",
+            addresses = serde_json::json!(addresses),
+        );
+        let output = std::process::Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", &program])
+            .output()
+            .expect("osascript");
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_star_stands_for_anything() {
-        let hits = |pattern: &str, url: &str| {
-            let pattern = regex::Regex::new(&glob(pattern)).expect("a regular expression");
-            pattern.is_match(url)
-        };
-        assert!(hits(
-            "https://*.example.com/*",
-            "https://a.b.example.com/c/d"
-        ));
-        assert!(!hits("https://*.example.com/*", "https://example.com/"));
-        assert!(!hits("https://example.com/", "https://example.com/more"));
-        assert!(!hits("https://example.com/*", "https://exampleXcom/"));
-        assert!(hits(
-            "*/a+b?c=(1)&d=[2]$",
-            "https://x.example/a+b?c=(1)&d=[2]$"
-        ));
+        for (rule, hits, misses) in [
+            (
+                "https://*.example.com/*",
+                &["https://a.b.example.com/c/d", "https://a.example.com/"][..],
+                &[
+                    "https://example.com/",
+                    "https://aXexample.com/",
+                    "https://a.example.com",
+                ][..],
+            ),
+            (
+                "https://example.com/",
+                &["https://example.com/"],
+                &[
+                    "https://example.com/more",
+                    "https://example.com",
+                    "xhttps://example.com/",
+                ],
+            ),
+            (
+                "*/a+b?c=(1)&d=[2]$",
+                &["https://x.example/a+b?c=(1)&d=[2]$", "/a+b?c=(1)&d=[2]$"],
+                &[
+                    "https://x.example/aab?c=(1)&d=[2]$",
+                    "https://x.example/a+b?c=(1)&d=[2]$$",
+                ],
+            ),
+            (
+                "*ab*abc**",
+                &["ababc", "xabxxababcx", "aababcabc"],
+                &["abc", "ababd", "ab*", ""],
+            ),
+            ("**", &["", "https://example.com/", "about:blank"], &[]),
+            (
+                r"regex:^https://(a|b)\.example\.com/",
+                &["https://a.example.com/", "https://b.example.com/c"],
+                &["https://c.example.com/", "xhttps://a.example.com/"],
+            ),
+            ("regex:(", &[], &["https://example.com/", "("]),
+        ] {
+            assert_eq!(
+                runs_at(rule, hits),
+                vec![true; hits.len()],
+                "{rule}: {hits:?}"
+            );
+            assert_eq!(
+                runs_at(rule, misses),
+                vec![false; misses.len()],
+                "{rule}: {misses:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_page_gets_no_files_that_are_for_other_sites() {
+        // It says yes to every comparison and looks at the function that asks.
+        let spy = "RegExp.prototype.exec = RegExp.prototype.test = function () {
+                       var asking = arguments.callee.caller;
+                       if (asking) throw new Error('read: ' + asking);
+                       return [''];
+                   };";
+        let mine = &["https://mine.example/"][..];
+        assert_eq!(runs_at_after(spy, "https://other.example/*", mine), [false]);
+        // What a regular expression cannot prevent, so that the text above
+        // RUNNER stays true.
+        assert_eq!(runs_at_after(spy, "regex:^https://other", mine), [true]);
     }
 
     #[test]
@@ -323,7 +433,7 @@ mod tests {
         let script = script("my site/it's.js", &text).expect("a script");
         let lines: Vec<&str> = script.lines().collect();
         assert!(lines[0].ends_with(
-            "(\"my site/it's.js\", false, [\"^https://example\\\\.com/.*$\"], \
+            "(\"my site/it's.js\", false, [\"https://example.com/*\"], [], \
              function () {//# sourceURL=inject/my_site/it_s.js"
         ));
         let rest = [
@@ -349,7 +459,7 @@ mod tests {
     fn a_name_cannot_break_out_of_its_quotes() {
         let text = format!("{START}// @name a\"b\\c\n// @match *\n{END}");
         let script = script("a.js", &text).expect("a script");
-        assert!(script.contains(r#"("a\"b\\c", true, [], function () {"#));
+        assert!(script.contains(r#"("a\"b\\c", true, [], [], function () {"#));
     }
 
     #[test]
