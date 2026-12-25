@@ -47,6 +47,9 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
+# Checksums in the sidecars of cached files, to tell edited ones apart. Already
+# part of the build through `png`.
+crc32fast = "1"
 # Embedded SQLite for unified state persistence (storage.db — window state +
 # recent URLs in a single KV table). `bundled` compiles SQLite C source into
 # the binary so we don't depend on the system libsqlite3 version (~700KB).
@@ -74,6 +77,8 @@ windows-core = "0.62"
 # Downloads, verifies and installs updates (`src/updater.rs`, configured via
 # `tauri.conf.json -> plugins.updater`). Windows only shows a notice.
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
+# Only for the cheap way to flush a file (`F_BARRIERFSYNC`), which std lacks.
+libc = "0.2"
 # AppKit and WebKit bindings for the dialogs, the titlebar buttons and the
 # gaps in wry's web view (`src/webkit.rs`); the versions match wry's.
 block2 = "0.6"

@@ -80,6 +80,7 @@ use webview2_com::WebResourceRequestedEventHandler;
 use windows::core::{Interface, HSTRING, PWSTR};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
+use crate::cache_store::Cache;
 use crate::hook::policy::{self, Decision};
 use crate::hook::protocol_bypass;
 use crate::hook::websocket;
@@ -247,10 +248,11 @@ fn handle_request(
         environment: environment.clone(),
     };
     let app_for_dispatch = app.clone();
+    let cache = app.state::<Cache>().inner().clone();
     let url_for_log = url.clone();
 
     rt().spawn(async move {
-        let decision = policy::evaluate(&url, &header_map).await;
+        let decision = policy::evaluate(&cache, &url, &header_map).await;
 
         // Hop back to the UI thread before touching the COM args / deferral.
         // `run_on_main_thread` requires `Send + 'static`; `HandlerHandles`

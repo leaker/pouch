@@ -2999,11 +2999,13 @@ version = "2.1.4"
 dependencies = [
  "arboard",
  "block2",
+ "crc32fast",
  "http",
  "http-body-util",
  "hudsucker",
  "hyper-tls",
  "hyper-util",
+ "libc",
  "mockito",
  "native-tls",
  "objc2",

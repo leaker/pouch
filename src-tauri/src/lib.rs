@@ -317,11 +317,7 @@ pub fn run() {
                 "[startup] {} startup address(es)",
                 cfg.startup_urls.len()
             );
-            tracing::info!(
-                target: "hook",
-                "[startup] cache root = {}",
-                cache_store::cache_root().display()
-            );
+            let cache = cache_store::Cache::open();
 
             // 1b. MITM proxy (macOS only). Started before any webview is
             //    built so `proxy_port()` is available when we apply the
@@ -341,7 +337,7 @@ pub fn run() {
             //    plain user-cancel.
             #[cfg(target_os = "macos")]
             {
-                if let Err(e) = mitm::start() {
+                if let Err(e) = mitm::start(cache) {
                     tracing::error!(target: "hook", "[mitm] start failed: {e}");
                 } else if let Err(e) = mitm::ensure_ca_trusted() {
                     tracing::error!(target: "hook", "[mitm] CA trust required: {e}");
@@ -349,6 +345,9 @@ pub fn run() {
                     std::process::exit(1);
                 }
             }
+
+            #[cfg(target_os = "windows")]
+            app.manage(cache);
 
             // 2. Scan inject/ rules. Editing files under inject/ at
             //    runtime is picked up on the next Cmd+R via a clean

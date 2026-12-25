@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use tracing::{debug, info, trace, warn};
 
-use crate::cache_store::{self, CacheKey, CachePolicy, Metadata, WriteOutcome};
+use crate::cache_store::{self, Cache, CacheKey, CachePolicy, Metadata, WriteOutcome};
 use crate::hook::ignore_filter;
 use crate::hook::protocol_bypass;
 use crate::http_fetcher;
@@ -183,7 +183,7 @@ fn forward_response_headers(headers: &http::HeaderMap) -> (Option<String>, Vec<(
 /// Callers should NOT pass cookie / auth headers from the webview here —
 /// the cookie jar is owned by the WebView2 runtime and replaying its
 /// cookies through reqwest could leak a session cookie cross-origin.
-pub async fn evaluate(url: &str, request_headers: &http::HeaderMap) -> Decision {
+pub async fn evaluate(cache: &Cache, url: &str, request_headers: &http::HeaderMap) -> Decision {
     // 1. Ignore-list: do not consult the cache, do not write the cache, but
     //    still fetch the response upstream so the platform layer can serve it
     //    (WebView2 deferral semantics: once we've called Deferral.complete(),
@@ -203,7 +203,10 @@ pub async fn evaluate(url: &str, request_headers: &http::HeaderMap) -> Decision 
     };
 
     // 3. Cache lookup.
-    if let Some((body, meta)) = cache_store::read(&cache_key).await {
+    let (reader, key) = (cache.clone(), cache_key.clone());
+    let stored = tokio::task::spawn_blocking(move || reader.read(&key)).await;
+    if let Some(stored) = stored.ok().flatten() {
+        let (body, meta) = (stored.body, stored.metadata);
         info!(target: "hook", "HIT key={} bytes={}", cache_key, body.len());
         // [CORS-DEBUG] On HIT we now replay the upstream `forwarded_headers`
         // that were captured into the sidecar at MISS write time (CORS,
@@ -241,7 +244,7 @@ pub async fn evaluate(url: &str, request_headers: &http::HeaderMap) -> Decision 
 
     // 4. Cache miss — fetch upstream and write through.
     debug!(target: "hook", "MISS key={} fetching upstream", cache_key);
-    fetch_and_cache(url, &cache_key, request_headers).await
+    fetch_and_cache(cache, url, &cache_key, request_headers).await
 }
 
 /// Fetch a URL upstream without consulting or writing the cache.
@@ -286,6 +289,7 @@ async fn fetch_only(url: &str, request_headers: &http::HeaderMap) -> Decision {
 
 /// Fetch a URL upstream and write it through to the cache before returning.
 async fn fetch_and_cache(
+    cache: &Cache,
     url: &str,
     cache_key: &CacheKey,
     request_headers: &http::HeaderMap,
@@ -370,8 +374,14 @@ async fn fetch_and_cache(
                     last_modified,
                     saved_at: cache_store::timestamp(),
                     forwarded_headers: forwarded_for_sidecar,
+                    ..Metadata::default()
                 };
-                match cache_store::write(cache_key, &body_bytes, &meta).await {
+                let (cache, key, body) = (cache.clone(), cache_key.clone(), body_bytes.clone());
+                let outcome = tokio::task::spawn_blocking(move || cache.write(&key, &body, meta))
+                    .await
+                    .map_err(std::io::Error::other)
+                    .flatten();
+                match outcome {
                     Err(e) => warn!(
                         target: "hook",
                         "MISS write_failed key={} err={} (serving fresh response anyway)",
@@ -539,8 +549,7 @@ mod tests {
     #[tokio::test]
     async fn evaluate_returns_empty_body_without_writing_cache() {
         let temp_root = tempfile::tempdir().expect("temp cache root");
-        let _guard = cache_store::CACHE_ROOT_OVERRIDE_LOCK.lock().await;
-        std::env::set_var("CACHE_ROOT_OVERRIDE", temp_root.path());
+        let cache = Cache::at(temp_root.path());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -560,7 +569,7 @@ mod tests {
 
         let url = format!("http://{addr}/empty-policy-response.txt");
         let cache_key = CacheKey::from_url(&url).expect("cache key");
-        let decision = evaluate(&url, &HeaderMap::new()).await;
+        let decision = evaluate(&cache, &url, &HeaderMap::new()).await;
         server.await.expect("server task");
 
         match decision {
@@ -574,7 +583,7 @@ mod tests {
         }
 
         assert!(
-            cache_store::read(&cache_key).await.is_none(),
+            cache.read(&cache_key).is_none(),
             "empty response bodies must not be persisted"
         );
         assert!(
@@ -588,7 +597,5 @@ mod tests {
                 .exists(),
             "cache sidecar should not exist for empty responses"
         );
-
-        std::env::remove_var("CACHE_ROOT_OVERRIDE");
     }
 }

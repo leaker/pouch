@@ -7,12 +7,17 @@
 //! Two rules hold everywhere in this module:
 //! - Pages choose their own URLs, so a URL must never name a file outside the
 //!   folder of its own host. [`CacheKey`] enforces this.
-//! - A body that exists belongs to the user. [`write`] never replaces one, and
-//!   [`read`] serves it even when its sidecar is gone.
+//! - A body that exists belongs to the user. [`Cache::write`] never replaces
+//!   one, and [`Cache::read`] serves it even when its sidecar is gone.
+//!
+//! Which responses are kept, and when a file answers a request, is decided in
+//! [`crate::hook::policy`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
@@ -50,13 +55,14 @@ pub struct CacheKey {
     /// Folder of the host, followed by one name per path segment.
     names: Vec<String>,
     /// The URL this key was made from, to recognise files that belong to a
-    /// different one.
+    /// different one. It has no fragment, and no port that goes without saying.
     url: Url,
 }
 
 impl CacheKey {
     pub fn from_url(url: &str) -> Result<Self, CacheKeyError> {
-        let url = Url::parse(url)?;
+        let mut url = Url::parse(url)?;
+        url.set_fragment(None);
         let host = url
             .host_str()
             .filter(|host| !host.is_empty())
@@ -318,7 +324,8 @@ pub fn should_cache(cache_control: Option<&str>) -> CachePolicy {
     CachePolicy::Store
 }
 
-/// Sidecar metadata recorded alongside each cached file.
+/// What the sidecar holds. Fields without a value in the files of older
+/// versions need a default.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Metadata {
     pub original_url: String,
@@ -327,20 +334,27 @@ pub struct Metadata {
     pub last_modified: Option<String>,
     /// ISO 8601 timestamp of when the entry was written.
     pub saved_at: String,
-
-    /// Headers from the upstream response that were forwarded to the webview
-    /// at cache write time. Excludes `Set-Cookie` (replay would leak stale
-    /// session cookies) and the hop-by-hop blacklist already filtered by
-    /// `forward_response_headers`. These are replayed verbatim on cache HIT
-    /// so CORS / Cache-Control / X-Frame-Options / CSP / Vary stay consistent
-    /// between the first MISS response and subsequent HITs.
-    ///
-    /// `#[serde(default)]` keeps old sidecars (written before this field
-    /// existed) deserialising cleanly — they fall back to an empty vec, which
-    /// preserves the pre-fix HIT behaviour for already-cached entries until
-    /// the user clears overrides/.
+    /// The other headers of the response, sent again with the file.
     #[serde(default)]
     pub forwarded_headers: Vec<(String, String)>,
+    /// The request headers that the site says its answer depends on (`Vary`),
+    /// with the values they had. `null` stands for a header that was not sent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vary: BTreeMap<String, Option<String>>,
+    /// Checksum of the body as Pouch saved it, which is how an edited file is
+    /// told from an untouched one. [`Cache::write`] fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32: Option<u32>,
+}
+
+impl Metadata {
+    /// The first value of a replayed header.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.forwarded_headers
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// The current time in the format of [`Metadata::saved_at`].
@@ -350,106 +364,160 @@ pub fn timestamp() -> String {
         .unwrap_or_default()
 }
 
-static CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
+/// A file that can answer a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub body: Vec<u8>,
+    pub metadata: Metadata,
+    /// Whether the user made or changed this file, as opposed to a copy of
+    /// what the site sent.
+    pub edited: bool,
+}
 
-#[cfg(test)]
-pub(crate) static CACHE_ROOT_OVERRIDE_LOCK: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
+/// What [`Cache::write`] did with a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Stored,
+    /// There already was a file. It may hold the user's changes, so it stays.
+    KeptExisting,
+}
 
-/// Returns the absolute path of the cache root.
-///
-/// `overrides/` in the user data folder (see [`crate::util::user_data_dir`]),
-/// or in the repo root for dev builds.
-///
-/// Honours the `CACHE_ROOT_OVERRIDE` env var (used by tests). The directory
-/// is created on first call, and its absolute path is logged once at INFO.
-pub fn cache_root() -> &'static Path {
-    // Tests need to redirect the cache root per-test; honour the override every
-    // call rather than caching it (the OnceLock is for the production path).
-    if let Ok(override_path) = std::env::var("CACHE_ROOT_OVERRIDE") {
-        // Leak to obtain a 'static reference; tests run with a tempdir per test
-        // and only set the override inside their own scope, so this is acceptable.
-        let path: &'static Path = Box::leak(PathBuf::from(override_path).into_boxed_path());
-        let _ = std::fs::create_dir_all(path);
-        return path;
+/// The folder with the files. Reading and writing block.
+#[derive(Debug, Clone)]
+pub struct Cache {
+    root: Arc<Path>,
+}
+
+impl Cache {
+    /// `overrides/` in the user data folder (see [`crate::util::user_data_dir`]),
+    /// or in the repo root for dev builds.
+    pub fn open() -> Self {
+        // Falls back to `./overrides` in the extremely unlikely case that the
+        // system names no folder for user data.
+        let folder = crate::util::user_data_dir(crate::util::UserDataKind::Overrides)
+            .unwrap_or_else(|| PathBuf::from("overrides"));
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            tracing::warn!(target: "hook", "[cache] cannot create {}: {e}", folder.display());
+        }
+        let root = folder
+            .canonicalize()
+            .unwrap_or_else(|_| crate::util::pretty_path(&folder));
+        tracing::info!(target: "hook", "[cache] files are in {}", root.display());
+        Self::at(&root)
     }
 
-    CACHE_ROOT
-        .get_or_init(|| {
-            // Falls back to `./overrides` (cwd-relative) in the extremely
-            // unlikely case that none of the resolver tiers can give us a
-            // path — keeps cache_root() infallible like the rest of pouch's
-            // boot path.
-            let candidate = crate::util::user_data_dir(crate::util::UserDataKind::Overrides)
-                .unwrap_or_else(|| PathBuf::from("overrides"));
-            if let Err(e) = std::fs::create_dir_all(&candidate) {
-                tracing::warn!(
-                    "[hook] failed to create cache root {}: {}",
-                    crate::util::pretty_path(&candidate).display(),
-                    e
-                );
+    pub(crate) fn at(root: &Path) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// The file for `key`. `None` when there is none, or when it was saved for
+    /// a different URL.
+    pub fn read(&self, key: &CacheKey) -> Option<Stored> {
+        let path = key.body_path(&self.root);
+        let Ok(body) = std::fs::read(&path) else {
+            let path = key.body_path_without_port(&self.root)?;
+            let metadata = read_sidecar(&path)?;
+            if !key.accepts(&metadata.original_url) {
+                return None;
             }
-            let resolved = candidate
-                .canonicalize()
-                .unwrap_or_else(|_| crate::util::pretty_path(&candidate));
-            tracing::info!("[hook] cache root: {}", resolved.display());
-            resolved
+            return Some(Stored::new(std::fs::read(&path).ok()?, metadata, &path));
+        };
+
+        if let Some(metadata) = read_sidecar(&path) {
+            if !key.accepts(&metadata.original_url) {
+                tracing::debug!(
+                    target: "hook",
+                    "[cache] {key} belongs to another URL: {}",
+                    metadata.original_url
+                );
+                return None;
+            }
+            return Some(Stored::new(body, metadata, &path));
+        }
+
+        // No sidecar: the user put this file here, or lost the sidecar. Either
+        // way it is what they want served.
+        let name = key.names.last()?;
+        if is_system_litter(name) {
+            return None;
+        }
+        Some(Stored {
+            body,
+            metadata: Metadata {
+                original_url: key.url.to_string(),
+                content_type: guess_content_type(name).map(str::to_string),
+                ..Metadata::default()
+            },
+            edited: true,
         })
-        .as_path()
+    }
+
+    /// Store a response, unless its file already exists.
+    pub fn write(
+        &self,
+        key: &CacheKey,
+        body: &[u8],
+        mut metadata: Metadata,
+    ) -> std::io::Result<WriteOutcome> {
+        /// Held while a pair of files gets its final names, so a body never
+        /// ends up next to the sidecar of another response.
+        static RENAMING: Mutex<()> = Mutex::new(());
+
+        let target = key.body_path(&self.root);
+        if target.try_exists()? {
+            return Ok(WriteOutcome::KeptExisting);
+        }
+        let folder = target
+            .parent()
+            .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
+        std::fs::create_dir_all(folder)?;
+        metadata.crc32 = Some(crc32fast::hash(body));
+        let sidecar_file = temp_file_with(folder, &serde_json::to_vec_pretty(&metadata)?)?;
+        let body_file = temp_file_with(folder, body)?;
+
+        let _renaming = RENAMING.lock().unwrap_or_else(PoisonError::into_inner);
+        if target.try_exists()? {
+            return Ok(WriteOutcome::KeptExisting);
+        }
+        // Sidecar first: if Pouch dies in between, a sidecar alone counts as
+        // "not cached", while a body alone would be served without its headers.
+        sidecar_file.persist(sidecar_path(&target))?;
+        body_file.persist(&target)?;
+        Ok(WriteOutcome::Stored)
+    }
+}
+
+impl Stored {
+    fn new(body: Vec<u8>, metadata: Metadata, path: &Path) -> Self {
+        let edited = match metadata.crc32 {
+            Some(saved) => crc32fast::hash(&body) != saved,
+            None => modified_apart(path, &sidecar_path(path)),
+        };
+        Self {
+            body,
+            metadata,
+            edited,
+        }
+    }
+}
+
+/// Whether a body was changed after its sidecar was written, judged by the
+/// times of the two files: versions up to 2.1.4 saved no checksum. They wrote
+/// the body first and the sidecar right after it. A body that is much older
+/// than its sidecar was put there by hand.
+fn modified_apart(body: &Path, sidecar: &Path) -> bool {
+    let time = |path: &Path| path.metadata().and_then(|file| file.modified());
+    let (Ok(body), Ok(sidecar)) = (time(body), time(sidecar)) else {
+        return true;
+    };
+    let later = |a: SystemTime, b: SystemTime| a.duration_since(b).unwrap_or_default();
+    later(body, sidecar) > Duration::from_secs(5) || later(sidecar, body) > Duration::from_secs(60)
 }
 
 fn sidecar_path(body: &Path) -> PathBuf {
     let mut path = body.as_os_str().to_owned();
     path.push(SIDECAR_SUFFIX);
     PathBuf::from(path)
-}
-
-/// Read a cached entry. Returns `None` when there is no body, or when the body
-/// was saved for a different URL.
-pub async fn read(key: &CacheKey) -> Option<(Vec<u8>, Metadata)> {
-    let key = key.clone();
-    tokio::task::spawn_blocking(move || read_from(cache_root(), &key))
-        .await
-        .ok()
-        .flatten()
-}
-
-fn read_from(root: &Path, key: &CacheKey) -> Option<(Vec<u8>, Metadata)> {
-    let path = key.body_path(root);
-    let Ok(body) = std::fs::read(&path) else {
-        let path = key.body_path_without_port(root)?;
-        let meta = read_sidecar(&path)?;
-        if !key.accepts(&meta.original_url) {
-            return None;
-        }
-        return Some((std::fs::read(&path).ok()?, meta));
-    };
-
-    if let Some(meta) = read_sidecar(&path) {
-        if !key.accepts(&meta.original_url) {
-            tracing::debug!(
-                target: "hook",
-                "cached file belongs to another URL key={} saved_for={}",
-                key,
-                meta.original_url
-            );
-            return None;
-        }
-        return Some((body, meta));
-    }
-
-    // No sidecar: the user put this file here, or lost the sidecar. Either way
-    // it is what they want served.
-    let name = key.names.last()?;
-    if is_system_litter(name) {
-        return None;
-    }
-    let meta = Metadata {
-        original_url: key.url.to_string(),
-        content_type: guess_content_type(name).map(str::to_string),
-        ..Metadata::default()
-    };
-    Some((body, meta))
 }
 
 fn read_sidecar(body: &Path) -> Option<Metadata> {
@@ -511,57 +579,21 @@ fn guess_content_type(name: &str) -> Option<&'static str> {
     })
 }
 
-/// What [`write`] did with a response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteOutcome {
-    Stored,
-    /// There already was a file. It may hold the user's changes, so it stays.
-    KeptExisting,
-}
-
-/// Store a response, unless its file already exists.
-pub async fn write(key: &CacheKey, body: &[u8], meta: &Metadata) -> std::io::Result<WriteOutcome> {
-    let (key, body, meta) = (key.clone(), body.to_vec(), meta.clone());
-    tokio::task::spawn_blocking(move || write_to(cache_root(), &key, &body, &meta))
-        .await
-        .map_err(std::io::Error::other)?
-}
-
-fn write_to(
-    root: &Path,
-    key: &CacheKey,
-    body: &[u8],
-    meta: &Metadata,
-) -> std::io::Result<WriteOutcome> {
-    /// Held while a pair of files gets its final names, so a body never ends up
-    /// next to the sidecar of another response.
-    static RENAMING: Mutex<()> = Mutex::new(());
-
-    let body_target = key.body_path(root);
-    if body_target.try_exists()? {
-        return Ok(WriteOutcome::KeptExisting);
-    }
-    let parent = body_target
-        .parent()
-        .ok_or_else(|| std::io::Error::other("cache path has no parent"))?;
-    std::fs::create_dir_all(parent)?;
-    let meta_file = temp_file_with(parent, &serde_json::to_vec_pretty(meta)?)?;
-    let body_file = temp_file_with(parent, body)?;
-
-    let _renaming = RENAMING.lock().unwrap_or_else(PoisonError::into_inner);
-    if body_target.try_exists()? {
-        return Ok(WriteOutcome::KeptExisting);
-    }
-    // Sidecar first: if Pouch dies in between, a sidecar alone counts as "not
-    // cached", while a body alone would be served without its headers.
-    meta_file.persist(sidecar_path(&body_target))?;
-    body_file.persist(&body_target)?;
-    Ok(WriteOutcome::Stored)
-}
-
+/// A new file in `folder` that has reached the disk, or at least will do so
+/// before anything written later. Otherwise a power failure could leave a file
+/// with the right name and no contents, which would count as edited.
 fn temp_file_with(folder: &Path, contents: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
     let mut file = tempfile::NamedTempFile::new_in(folder)?;
     std::io::Write::write_all(&mut file, contents)?;
+    // `sync_all` takes 7 ms per file on macOS, this takes 1 ms.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a plain call on a file that stays open meanwhile.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
+            return Ok(file);
+        }
+    }
     file.as_file().sync_all()?;
     Ok(file)
 }
@@ -586,17 +618,30 @@ mod tests {
             etag: Some("\"abc\"".to_string()),
             last_modified: Some("Wed, 01 Jan 2025 00:00:00 GMT".to_string()),
             saved_at: "2026-05-06T12:00:00Z".to_string(),
-            forwarded_headers: Vec::new(),
+            ..Metadata::default()
         }
+    }
+
+    fn cache(root: &TempDir) -> Cache {
+        Cache::at(root.path())
     }
 
     /// Store `body` the way the proxy does: key and sidecar from the same URL.
     fn store(root: &TempDir, url: &str, body: &[u8]) -> WriteOutcome {
-        write_to(root.path(), &key(url), body, &meta_for(url)).unwrap()
+        cache(root).write(&key(url), body, meta_for(url)).unwrap()
+    }
+
+    fn read(root: &TempDir, url: &str) -> Option<Stored> {
+        cache(root).read(&key(url))
     }
 
     fn load(root: &TempDir, url: &str) -> Option<Vec<u8>> {
-        read_from(root.path(), &key(url)).map(|(body, _)| body)
+        read(root, url).map(|stored| stored.body)
+    }
+
+    fn touch(file: &Path, time: SystemTime) {
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(time).unwrap();
     }
 
     // --- names ------------------------------------------------------------
@@ -728,9 +773,9 @@ mod tests {
             let Ok(key) = CacheKey::from_url(url) else {
                 continue;
             };
-            let leaked = read_from(&root, &key).map(|(body, _)| body);
+            let leaked = Cache::at(&root).read(&key).map(|stored| stored.body);
             assert_ne!(leaked.as_deref(), Some(&b"private"[..]), "{url}");
-            let _ = write_to(&root, &key, b"attacker", &meta_for(url));
+            let _ = Cache::at(&root).write(&key, b"attacker", meta_for(url));
         }
 
         assert_eq!(
@@ -785,12 +830,19 @@ mod tests {
             ("Vary".into(), "Accept-Encoding".into()),
         ];
 
-        let outcome = write_to(root.path(), &key(url), b"{}", &meta).unwrap();
+        meta.vary = [("x-tenant".to_string(), None)].into();
+
+        let outcome = cache(&root).write(&key(url), b"{}", meta.clone()).unwrap();
 
         assert_eq!(outcome, WriteOutcome::Stored);
+        meta.crc32 = Some(0xA3A6_BF43);
         assert_eq!(
-            read_from(root.path(), &key(url)),
-            Some((b"{}".to_vec(), meta))
+            read(&root, url),
+            Some(Stored {
+                body: b"{}".to_vec(),
+                metadata: meta,
+                edited: false
+            })
         );
         assert_eq!(load(&root, "https://api.example.com/data?id=8"), None);
     }
@@ -814,10 +866,10 @@ mod tests {
                 Some(text) => std::fs::write(&sidecar, text).unwrap(),
             }
             assert_eq!(store(&root, url, b"newer"), WriteOutcome::KeptExisting);
-            let (body, meta) = read_from(root.path(), &key(url)).unwrap();
-            assert_eq!(body, b"edited");
+            let stored = read(&root, url).unwrap();
+            assert_eq!(stored.body, b"edited");
             assert_eq!(
-                meta.content_type.as_deref(),
+                stored.metadata.content_type.as_deref(),
                 Some("text/javascript; charset=utf-8")
             );
         }
@@ -843,10 +895,11 @@ mod tests {
             std::fs::write(root.path().join("x.com").join(name), b"x").unwrap();
         }
 
-        let (body, meta) = read_from(root.path(), &key("https://x.com/mine.css")).unwrap();
-        assert_eq!(body, b"x");
+        let stored = read(&root, "https://x.com/mine.css").unwrap();
+        assert_eq!(stored.body, b"x");
+        assert!(stored.edited);
         assert_eq!(
-            meta.content_type.as_deref(),
+            stored.metadata.content_type.as_deref(),
             Some("text/css; charset=utf-8")
         );
         assert_eq!(load(&root, "https://x.com/.DS_Store"), None);
@@ -904,8 +957,8 @@ mod tests {
         assert!(!root.path().join("x.com/note.txt.meta.json").exists());
 
         store(&root, "https://x.com/note.txt", b"note");
-        let (_, meta) = read_from(root.path(), &key("https://x.com/note.txt")).unwrap();
-        assert_eq!(meta.content_type.as_deref(), Some("text/plain"));
+        let stored = read(&root, "https://x.com/note.txt").unwrap();
+        assert_eq!(stored.metadata.content_type.as_deref(), Some("text/plain"));
         assert_eq!(
             load(&root, "https://x.com/note.txt.meta.json").unwrap(),
             planted
@@ -950,11 +1003,54 @@ mod tests {
         )
         .unwrap();
 
-        let (body, meta) =
-            read_from(root.path(), &key("https://legacy.example.com/old.txt")).unwrap();
-        assert_eq!(body, b"legacy");
-        assert_eq!(meta.content_type.as_deref(), Some("text/plain"));
-        assert!(meta.forwarded_headers.is_empty());
+        let stored = read(&root, "https://legacy.example.com/old.txt").unwrap();
+        assert_eq!(stored.body, b"legacy");
+        assert_eq!(stored.metadata.content_type.as_deref(), Some("text/plain"));
+        assert!(stored.metadata.forwarded_headers.is_empty());
+    }
+
+    #[test]
+    fn edits_are_told_from_untouched_copies() {
+        let root = TempDir::new().unwrap();
+        let url = "https://x.com/app.js";
+        store(&root, url, b"let speed = 1;");
+        let file = root.path().join("x.com/app.js");
+        let sidecar = sidecar_path(&file);
+        let edited = || read(&root, url).unwrap().edited;
+        assert!(!edited());
+
+        // The times of the files mean nothing once there is a checksum: they
+        // change when a folder is copied or restored.
+        let now = SystemTime::now();
+        touch(&file, now + Duration::from_secs(3600));
+        assert!(!edited());
+        std::fs::write(&file, b"let speed = 9;").unwrap();
+        touch(&file, now);
+        assert!(edited());
+
+        // Up to 2.1.4 there was none, so the times have to do.
+        let mut old = meta_for(url);
+        old.crc32 = None;
+        std::fs::write(&sidecar, serde_json::to_vec(&old).unwrap()).unwrap();
+        for (body_is_newer_by, expected) in [
+            (0, false),
+            (2, false),
+            (-30, false),
+            (60, true),
+            (-3600, true),
+        ] {
+            touch(&sidecar, now);
+            let offset = Duration::from_secs(i64::unsigned_abs(body_is_newer_by));
+            touch(
+                &file,
+                if body_is_newer_by < 0 {
+                    now - offset
+                } else {
+                    now + offset
+                },
+            );
+            assert_eq!(edited(), expected, "{body_is_newer_by} s");
+        }
     }
 
     /// Two responses racing for one file: whichever wins, its headers win too.
@@ -964,16 +1060,18 @@ mod tests {
         let url = "https://x.com/race.js";
         std::thread::scope(|scope| {
             for i in 0..16 {
-                let root = root.path();
+                let cache = cache(&root);
                 scope.spawn(move || {
                     let mut meta = meta_for(url);
                     meta.etag = Some(i.to_string());
-                    write_to(root, &key(url), i.to_string().as_bytes(), &meta).unwrap();
+                    cache
+                        .write(&key(url), i.to_string().as_bytes(), meta)
+                        .unwrap();
                 });
             }
         });
-        let (body, meta) = read_from(root.path(), &key(url)).unwrap();
-        assert_eq!(String::from_utf8(body).ok(), meta.etag);
+        let stored = read(&root, url).unwrap();
+        assert_eq!(String::from_utf8(stored.body).ok(), stored.metadata.etag);
         assert_eq!(
             std::fs::read_dir(root.path().join("x.com"))
                 .unwrap()

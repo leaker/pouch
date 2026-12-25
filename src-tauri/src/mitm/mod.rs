@@ -26,6 +26,8 @@ use std::sync::OnceLock;
 use thiserror::Error;
 use tokio::runtime::Runtime;
 
+use crate::cache_store::Cache;
+
 #[derive(Debug, Error)]
 pub enum MitmError {
     #[error("CA error: {0}")]
@@ -53,7 +55,7 @@ static MITM_RT: OnceLock<Runtime> = OnceLock::new();
 /// dedicated tokio runtime. Returns the chosen port.
 ///
 /// Idempotent: subsequent calls return the cached port.
-pub fn start() -> Result<u16, MitmError> {
+pub fn start(cache: Cache) -> Result<u16, MitmError> {
     if let Some(&port) = PROXY_PORT.get() {
         return Ok(port);
     }
@@ -144,7 +146,7 @@ pub fn start() -> Result<u16, MitmError> {
         .with_listener(tokio_listener)
         .with_ca(authority)
         .with_http_connector(https)
-        .with_http_handler(handler::PouchHandler::default())
+        .with_http_handler(handler::PouchHandler::new(cache))
         .build()
         .map_err(|e| MitmError::Build(format!("{e:?}")))?;
 

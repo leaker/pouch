@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::cache_store::{self, CacheKey, CachePolicy, Metadata, WriteOutcome};
+use crate::cache_store::{self, Cache, CacheKey, CachePolicy, Metadata, WriteOutcome};
 use crate::hook::ignore_filter;
 use crate::hook::protocol_bypass;
 use crate::hook::websocket;
@@ -63,13 +63,23 @@ struct RequestMeta {
     handle_request_ms: u128,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PouchHandler {
+    cache: Cache,
     /// Set by `handle_request` when a GET passes the ignore filter and
     /// produces a usable cache key; cleared by `handle_response`. `None`
     /// means handle_response should pass through untouched (non-GET, ignored,
     /// or unparseable URL).
     request_meta: Option<RequestMeta>,
+}
+
+impl PouchHandler {
+    pub fn new(cache: Cache) -> Self {
+        Self {
+            cache,
+            request_meta: None,
+        }
+    }
 }
 
 impl HttpHandler for PouchHandler {
@@ -270,7 +280,10 @@ impl HttpHandler for PouchHandler {
         // hudsucker forwards it straight to the webview without touching
         // upstream. On MISS, record meta for handle_response.
         let cache_read_started_at = Instant::now();
-        if let Some((body, meta)) = cache_store::read(&cache_key).await {
+        let (cache, key) = (self.cache.clone(), cache_key.clone());
+        let stored = tokio::task::spawn_blocking(move || cache.read(&key)).await;
+        if let Some(stored) = stored.ok().flatten() {
+            let (body, meta) = (stored.body, stored.metadata);
             let cache_read_ms = elapsed_ms(cache_read_started_at);
             let body_len = body.len();
             let response_build_started_at = Instant::now();
@@ -552,9 +565,19 @@ impl HttpHandler for PouchHandler {
                         last_modified,
                         saved_at: cache_store::timestamp(),
                         forwarded_headers: sidecar_headers,
+                        ..Metadata::default()
                     };
                     let cache_write_started_at = Instant::now();
-                    let outcome = cache_store::write(&meta.cache_key, &body_bytes, &metadata).await;
+                    let (cache, key, body) = (
+                        self.cache.clone(),
+                        meta.cache_key.clone(),
+                        body_bytes.clone(),
+                    );
+                    let outcome =
+                        tokio::task::spawn_blocking(move || cache.write(&key, &body, metadata))
+                            .await
+                            .map_err(std::io::Error::other)
+                            .flatten();
                     cache_write_ms = Some(elapsed_ms(cache_write_started_at));
                     match outcome {
                         Err(e) => {
