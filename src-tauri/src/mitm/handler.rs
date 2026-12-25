@@ -62,7 +62,7 @@ impl Proxy {
             }
         }
 
-        let (uri, is_page) = (req.uri().clone(), is_page(req.headers()));
+        let (uri, is_page) = (req.uri().clone(), policy::is_page(req.headers()));
         let sent = Instant::now();
         let mut res = match self.sites.send(req.map(BodyExt::boxed_unsync)).await {
             Ok(res) => res,
@@ -114,18 +114,6 @@ impl Proxy {
             });
         }
         res.map(BodyExt::boxed_unsync)
-    }
-}
-
-/// Whether the answer to a request is what a window shows. A frame that does
-/// not load stays empty, as in other browsers.
-fn is_page(headers: &HeaderMap) -> bool {
-    match headers.get("sec-fetch-dest") {
-        Some(destination) => destination == "document",
-        // WebKit tells http sites nothing about it.
-        None => headers
-            .get(header::ACCEPT)
-            .is_some_and(|types| types.as_bytes().starts_with(b"text/html")),
     }
 }
 

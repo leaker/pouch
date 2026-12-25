@@ -212,7 +212,12 @@ impl Request {
         if content_type.as_deref().is_some_and(is_endless) {
             return Err("stream");
         }
-        if is_download(headers) {
+        let opens =
+            |content_type: &str| is_document(content_type) || is_building_block(content_type);
+        if is_download(headers)
+            // A link to a file, which the web view does not know how to show.
+            || is_page(&self.headers) && !content_type.as_deref().is_none_or(opens)
+        {
             return Err("download");
         }
         if text(header::CONTENT_LENGTH)
@@ -309,6 +314,18 @@ pub fn has_directive(headers: &HeaderMap, wanted: &str) -> bool {
     })
 }
 
+/// Whether the answer to a request is what a window shows. (Without
+/// `Sec-Fetch-Dest`, frames look the same.)
+pub fn is_page(request: &HeaderMap) -> bool {
+    match request.get("sec-fetch-dest") {
+        Some(destination) => destination == "document",
+        // WebKit tells http sites nothing about it.
+        None => request
+            .get(header::ACCEPT)
+            .is_some_and(|types| types.as_bytes().starts_with(b"text/html")),
+    }
+}
+
 /// The comma-separated values of a header in lower case, from all its lines.
 pub fn tokens(headers: &HeaderMap, name: impl AsHeaderName) -> impl Iterator<Item = String> + '_ {
     headers
@@ -366,6 +383,18 @@ fn is_download(response: &HeaderMap) -> bool {
         .get(header::CONTENT_DISPOSITION)
         .map(|value| String::from_utf8_lossy(value.as_bytes()))
         .is_some_and(|disposition| without_parameters(&disposition) == "attachment")
+}
+
+/// What a window can show, apart from pictures, sound and video.
+fn is_document(content_type: &str) -> bool {
+    let essence = without_parameters(content_type);
+    essence.starts_with("text/")
+        || essence.ends_with("+xml")
+        || essence.ends_with("+json")
+        || matches!(
+            essence.as_str(),
+            "application/json" | "application/pdf" | "application/xml"
+        )
 }
 
 /// What pages are made of, as opposed to documents and data.
@@ -765,6 +794,36 @@ mod tests {
         let name = HeaderValue::from_bytes("attachment; filename=\"\u{e9}.zip\"".as_bytes());
         foreign.insert(header::CONTENT_DISPOSITION, name.unwrap());
         assert_eq!(request.keep(StatusCode::OK, &foreign), Err("download"));
+    }
+
+    #[test]
+    fn linked_files_are_not_saved() {
+        let in_a_window: Lines = &[("accept", "text/html,application/xhtml+xml,*/*;q=0.8")];
+        let document: Lines = &[("sec-fetch-dest", "document"), ("accept", "*/*")];
+        let in_a_page: Lines = &[("sec-fetch-dest", "script"), ("accept", "*/*")];
+        let kept = |request: Lines, content_type: &str| {
+            let response = map(&[("content-type", content_type)]);
+            get(URL, request).keep(StatusCode::OK, &response)
+        };
+        for file in ["application/zip", "Application/Octet-Stream; x=y"] {
+            assert_eq!(kept(in_a_window, file), Err("download"), "{file}");
+            assert_eq!(kept(document, file), Err("download"), "{file}");
+            assert!(kept(in_a_page, file).is_ok(), "{file}");
+        }
+        for shown in [
+            "text/html; charset=utf-8",
+            "application/xhtml+xml",
+            "application/json",
+            "application/ld+json",
+            "application/pdf",
+            "image/png",
+            "video/mp4",
+            "text/javascript",
+        ] {
+            assert!(kept(in_a_window, shown).is_ok(), "{shown}");
+        }
+        let untyped = get(URL, in_a_window).keep(StatusCode::OK, &map(&[]));
+        assert!(untyped.is_ok());
     }
 
     #[test]
