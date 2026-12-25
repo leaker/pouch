@@ -102,7 +102,7 @@ A fully-commented default is seeded on first launch and never overwritten — op
   - `wildcard` — host glob; `*` matches one label and does not cross `.` (`{ wildcard = "*.google.com" }` matches `fonts.google.com` but not `google.com`).
   - `url_wildcard` — full-URL glob; `*` matches any characters including `/`. Anchored at both ends.
   - `url_regex` — raw regex against the full URL; you control the anchors.
-- `service_workers` — Windows only: whether pages may use service workers. Default `false`, because Pouch can neither stash nor replace what a page loads through one. Set it to `true` for a site that needs them, for example to work offline. On macOS there are none.
+- `service_workers` — whether pages may use service workers. Default `false`, because a page that loads its files through one may not show what you change in `overrides/`, and on Windows Pouch cannot stash those files either. Set it to `true` for a site that needs them, for example to work offline.
 - `updater.auto_check` — whether Pouch silently checks for updates ~5 seconds after launch and again every 24 hours. Default `true`. On macOS, setting it to `false` keeps the "Check for Updates…" menu item available for an on-demand check; on Windows there is no manual entry, so `false` means **no checks at all**.
 
 See the [sample `hook.conf.toml`](hook.conf.toml) at the project root for inline documentation on every field, including how parse failures are handled.

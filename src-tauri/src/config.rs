@@ -57,7 +57,7 @@ struct ConfigFile {
     /// Optional window dimensions. Missing → [`WindowDimensions::default`].
     #[serde(default)]
     window_dimensions: Option<WindowDimensions>,
-    /// Whether pages may use service workers. Only Windows has them.
+    /// Whether pages may use service workers.
     #[serde(default)]
     service_workers: bool,
     /// Optional ignoreUrls list — see `hook/ignore_filter.rs` for the

@@ -117,11 +117,12 @@ ignore_urls = [
 ]
 
 # -----------------------------------------------------------------------------
-# service_workers: whether pages may use service workers. Windows only.
+# service_workers: whether pages may use service workers.
 # -----------------------------------------------------------------------------
-# Pouch can neither save nor replace what a page loads through a service
-# worker, so pages do not get any, as on macOS, where web views have none. Set
-# this to true for a site that needs them, for example to work offline.
+# A service worker is a script of a site that answers requests by itself, often
+# with copies it made earlier. The page then does not show what you change in
+# overrides/, so pages do not get any. Set this to true for a site that needs
+# them, for example to work offline.
 service_workers = false
 
 # -----------------------------------------------------------------------------

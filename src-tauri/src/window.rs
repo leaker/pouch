@@ -29,10 +29,10 @@ const LOADING_TITLE: &str = "\u{23f3} Loading...";
 /// Title of a window whose page has neither a title nor a host name.
 const FALLBACK_TITLE: &str = "Pouch";
 
-/// Takes service workers away from pages on Windows, because what a page loads
-/// through one can be neither saved nor replaced. Sites get along without them:
-/// web views on macOS have none. One from an earlier version of Pouch is gone
-/// when its page loads the next time.
+/// Takes service workers away from pages. One that answers from copies of its
+/// own hides what the user changed in `overrides/`, and on Windows nothing that
+/// passes through one can be saved or replaced. Those that a page has from
+/// before are gone when it loads the next time.
 const NO_SERVICE_WORKERS: &str = "\
 try {
   navigator.serviceWorker.getRegistrations()
@@ -51,7 +51,7 @@ pub(crate) type Builder<'a> = WebviewWindowBuilder<'a, Wry, AppHandle>;
 /// What every window is built with. Managed as Tauri state.
 pub(crate) struct Settings {
     dimensions: WindowDimensions,
-    /// Whether pages may use service workers. Only Windows has them.
+    /// Whether pages may use service workers.
     service_workers: bool,
     /// The `inject/` rules as one script; `None` without rules.
     inject_script: Option<String>,
@@ -184,7 +184,7 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
         .on_page_load(show_progress)
         .on_new_window(move |url, features| open_for_page(&app_for_popups, url, features));
     let settings = app.state::<Settings>();
-    if cfg!(target_os = "windows") && !settings.service_workers {
+    if !settings.service_workers {
         builder = builder.initialization_script_for_all_frames(NO_SERVICE_WORKERS);
     }
     if let Some(script) = &settings.inject_script {
