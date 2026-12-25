@@ -82,7 +82,12 @@ pub(crate) fn add_link(alert: &NSAlert, text: &str, url: &str) {
 /// Show the message box in the middle of the screen and wait for its answer:
 /// true when the first button was pressed.
 pub(crate) fn run(alert: &NSAlert) -> bool {
-    alert.runModal() == NSAlertFirstButtonReturn
+    choose(alert) == 0
+}
+
+/// [`run`] for more than two buttons: the number of the one that was pressed.
+pub(crate) fn choose(alert: &NSAlert) -> isize {
+    alert.runModal() - NSAlertFirstButtonReturn
 }
 
 /// Show the message box on `window` while the other windows go on. `answer`

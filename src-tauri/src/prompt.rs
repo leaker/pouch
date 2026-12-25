@@ -8,7 +8,7 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use tauri::AppHandle;
 use url::Url;
 
-use crate::{address, alert, recent, window};
+use crate::{address, alert, recent, util, window};
 
 /// Wide enough to check a long address, such as a login link, at a glance.
 const FIELD_WIDTH: f64 = 1280.0;
@@ -20,7 +20,7 @@ const DROPDOWN_ROWS: isize = 8;
 
 /// Ask for an address and open it in a new window.
 pub(crate) fn new_window(app: &AppHandle) {
-    let Some(url) = ask("New Window", "Enter a web address.") else {
+    let Some(url) = ask("New Window", "Enter a web address.", false) else {
         return;
     };
     if let Err(e) = window::open(app, url) {
@@ -34,16 +34,31 @@ pub(crate) fn welcome(mistakes: Option<String>) -> Option<Url> {
     let reason = mistakes.map_or_else(String::new, |mistakes| {
         format!("There are mistakes in hook.conf.toml:\n\n{mistakes}\n\n")
     });
-    let message = format!("{reason}Enter a web address to open.");
-    ask("Welcome to Pouch", &message)
+    let message = format!(
+        "{reason}Enter a web address to open. For pages that open at every start, add them to \
+         hook.conf.toml."
+    );
+    ask("Welcome to Pouch", &message, true)
 }
 
-/// Ask until the answer is an address or the user cancels.
-fn ask(title: &str, message: &str) -> Option<Url> {
+/// Ask until the answer is an address or the user cancels. `with_folder` adds a
+/// button for the folder with `hook.conf.toml`.
+fn ask(title: &str, message: &str, with_folder: bool) -> Option<Url> {
     let mut message = message.to_owned();
     let mut typed = String::new();
     loop {
-        typed = show(title, &message, &typed)?;
+        let answer;
+        (answer, typed) = show(title, &message, &typed, with_folder)?;
+        match answer {
+            Answer::Open => {}
+            Answer::Folder => {
+                if let Err(e) = util::reveal_pouch_folder() {
+                    tracing::warn!(target: "hook", "[prompt] the folder did not open: {e}");
+                }
+                continue;
+            }
+            Answer::Cancel => return None,
+        }
         match address::parse(&typed) {
             Ok(url) => {
                 // As typed rather than as parsed, so that the dropdown shows
@@ -56,11 +71,22 @@ fn ask(title: &str, message: &str) -> Option<Url> {
     }
 }
 
-/// Show the prompt once, with `typed` in its field, and return what the field
-/// contains when the user presses "Open".
-fn show(title: &str, message: &str, typed: &str) -> Option<String> {
+enum Answer {
+    Open,
+    Folder,
+    Cancel,
+}
+
+/// Show the prompt once, with `typed` in its field, and return the button that
+/// the user presses and what the field contains then.
+fn show(title: &str, message: &str, typed: &str, with_folder: bool) -> Option<(Answer, String)> {
     let mtm = MainThreadMarker::new()?;
-    let alert = alert::new(mtm, title, message, &["Open", "Cancel"]);
+    let buttons: &[&str] = if with_folder {
+        &["Open", "Open Folder", "Cancel"]
+    } else {
+        &["Open", "Cancel"]
+    };
+    let alert = alert::new(mtm, title, message, buttons);
     alert::set_symbol(&alert, "globe");
 
     let screen = NSScreen::mainScreen(mtm).map(|screen| screen.visibleFrame().size.width);
@@ -76,5 +102,10 @@ fn show(title: &str, message: &str, typed: &str) -> Option<String> {
     alert.setAccessoryView(Some(&field));
     alert.window().setInitialFirstResponder(Some(&field));
 
-    alert::run(&alert).then(|| field.stringValue().to_string())
+    let answer = match alert::choose(&alert) {
+        0 => Answer::Open,
+        1 if with_folder => Answer::Folder,
+        _ => Answer::Cancel,
+    };
+    Some((answer, field.stringValue().to_string()))
 }
