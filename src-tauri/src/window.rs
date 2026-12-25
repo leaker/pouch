@@ -187,6 +187,10 @@ fn new_builder<'a>(app: &'a AppHandle, label: &str, url: Url, title: &str) -> Bu
     if !settings.service_workers {
         builder = builder.initialization_script_for_all_frames(NO_SERVICE_WORKERS);
     }
+    #[cfg(target_os = "windows")]
+    if !settings.scripts.is_empty() {
+        builder = builder.initialization_script_for_all_frames(crate::inject::NEXT_DOCUMENT);
+    }
     for script in &settings.scripts {
         builder = builder.initialization_script_for_all_frames(script);
     }

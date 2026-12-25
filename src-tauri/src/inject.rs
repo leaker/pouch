@@ -30,15 +30,48 @@ use tracing::{info, warn};
 use crate::util::{pretty_path, user_data_path, UserDataKind};
 
 /// Runs the code of a file if the document has an address that the file is for.
+///
+/// A popup begins as an empty document, `about:blank`. A bare `@match *` waits
+/// there for the page, see [`NEXT_DOCUMENT`]; the window can be the same for
+/// both, and the file would run in it twice.
 const RUNNER: &str = r#"(function (name, everywhere, patterns, run) {
   function matches(pattern) {
     try { return new RegExp(pattern).test(location.href); }
     catch (e) { console.error('[hook-inject] "' + name + '": bad regular expression', pattern, e); }
   }
-  if (!(everywhere && window === window.top) && !patterns.some(matches)) return;
-  try { run(); }
-  catch (e) { console.error('[hook-inject] "' + name + '" failed:', e); }
+  function start() {
+    var empty = window.opener && location.href === 'about:blank';
+    if (!(everywhere && window === window.top && !empty) && !patterns.some(matches)) return;
+    try { run(); }
+    catch (e) { console.error('[hook-inject] "' + name + '" failed:', e); }
+  }
+  if (location.href === 'about:blank') addEventListener('pouch-next-document', start, { once: true });
+  start();
 })"#;
+
+/// Starts the files again when an empty popup or frame gets its page (Windows).
+///
+/// WebView2 runs initialization scripts when a window is new. If a page opens a
+/// popup or a frame for its own site, Chromium keeps the window of the empty
+/// document for the page that follows, with everything the opener has put
+/// there, and the scripts would never see the page.
+///
+/// No event tells that the page has come before its own scripts run. Between
+/// the end of the empty document and those scripts, messages are delivered, so
+/// one goes back and forth until the document is another.
+#[cfg(target_os = "windows")]
+pub(crate) const NEXT_DOCUMENT: &str = r#"(function () {
+  if (location.href !== 'about:blank' || (window === window.top && !window.opener)) return;
+  var empty = document;
+  addEventListener('pagehide', function () {
+    var channel = new MessageChannel(), rounds = 0;
+    channel.port1.onmessage = function () {
+      if (document !== empty) dispatchEvent(new Event('pouch-next-document'));
+      else if (++rounds < 10000) channel.port2.postMessage(0);
+    };
+    channel.port2.postMessage(0);
+  }, { once: true });
+})();"#;
 
 /// The initialization scripts for every window.
 pub(crate) fn load() -> Vec<String> {
