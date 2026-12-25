@@ -39,6 +39,7 @@ use std::collections::HashSet;
 use std::sync::{mpsc, OnceLock};
 
 use block2::Block;
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{class, msg_send, sel, MainThreadOnly};
 use objc2_app_kit::NSTextField;
@@ -280,17 +281,24 @@ extern "C-unwind" fn create_window(
 
 /// If the page goes to a link for another app, see to it and return true.
 fn offer_to_app(view: &WKWebView, action: &WKNavigationAction) -> bool {
-    // SAFETY: plain getters of a live object. The first one is not public.
-    let (clicked, url): (bool, _) = unsafe {
+    // SAFETY: plain getters of a live object. The first one is not public, and
+    // the second one is nil when no page is behind the action.
+    let (clicked, frame, url): (bool, Option<Retained<WKFrameInfo>>, _) = unsafe {
         let clicked = msg_send![action, _isUserInitiated];
-        (clicked, action.request().URL())
+        (
+            clicked,
+            msg_send![action, sourceFrame],
+            action.request().URL(),
+        )
     };
     let url = url.and_then(|url| url.absoluteString());
     let url = url.and_then(|url| Url::parse(&url.to_string()).ok());
     let Some(url) = url.filter(external::is_for_an_app) else {
         return false;
     };
-    external::offer(view, &url, clicked);
+    // Not the address of the page: a frame of another site may be behind it.
+    let site = frame.map_or(site_name("", 0), |frame| site(&frame));
+    external::offer(view, &site, &url, clicked);
     true
 }
 
@@ -539,13 +547,8 @@ fn show_dialog(
     let Some(window) = view.window() else {
         return answer(false);
     };
-    // SAFETY: plain getters of live objects.
-    let (host, port) = unsafe {
-        let origin = frame.securityOrigin();
-        (origin.host(), origin.port())
-    };
-
-    let title = dialog_title(&host.to_string(), port);
+    // Who is talking, so that a page cannot pass its message off as Pouch's.
+    let title = format!("{} says", site(frame));
     let buttons: &[&str] = if can_cancel {
         &["OK", "Cancel"]
     } else {
@@ -559,13 +562,22 @@ fn show_dialog(
     alert::show_on(&alert, &window, answer);
 }
 
-/// Who is talking, so that a page cannot pass its message off as Pouch's.
+/// The site that `frame` shows, as a name for messages.
+fn site(frame: &WKFrameInfo) -> String {
+    // SAFETY: plain getters of live objects.
+    let (host, port) = unsafe {
+        let origin = frame.securityOrigin();
+        (origin.host(), origin.port())
+    };
+    site_name(&host.to_string(), port)
+}
+
 /// `port` is 0 for the scheme's default port.
-fn dialog_title(host: &str, port: isize) -> String {
+fn site_name(host: &str, port: isize) -> String {
     match (host, port) {
-        ("", _) => "This page says".to_owned(),
-        (host, 0) => format!("{host} says"),
-        (host, port) => format!("{host}:{port} says"),
+        ("", _) => "This page".to_owned(),
+        (host, 0) => host.to_owned(),
+        (host, port) => format!("{host}:{port}"),
     }
 }
 
@@ -621,10 +633,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_dialog_names_its_origin() {
-        assert_eq!(dialog_title("example.com", 0), "example.com says");
-        assert_eq!(dialog_title("localhost", 3000), "localhost:3000 says");
-        assert_eq!(dialog_title("", 0), "This page says");
+    fn a_message_names_its_site() {
+        assert_eq!(site_name("example.com", 0), "example.com");
+        assert_eq!(site_name("localhost", 3000), "localhost:3000");
+        assert_eq!(site_name("", 0), "This page");
     }
 
     #[test]

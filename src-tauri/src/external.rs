@@ -1,7 +1,7 @@
 //! Links to other apps, such as `mailto:` and `zoommtg:`. WebKit leaves them to
 //! the app around it, which has to ask first: otherwise every page could start
-//! other programs. WebView2 does all of that itself, but only for a page that
-//! goes to such a link, not for one that wants a new window for it.
+//! other programs. WebView2 does all of that itself, except for a link that
+//! wants a new window; see [`crate::webview2::follow_links_to_apps`].
 
 use url::Url;
 
@@ -21,16 +21,6 @@ pub(crate) fn is_for_an_app(url: &Url) -> bool {
     !IN_PAGE.contains(&url.scheme())
 }
 
-/// The page in `window` wants a new window for `url`, which is for another app.
-/// Let it go there itself.
-#[cfg(target_os = "windows")]
-pub(crate) fn follow(window: &tauri::WebviewWindow, url: &Url) {
-    let code = format!("location.href = {}", serde_json::json!(url.as_str()));
-    if let Err(e) = window.eval(code) {
-        tracing::warn!(target: "hook", "[external] {}: {e}", window.label());
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) use macos::offer;
 
@@ -45,10 +35,11 @@ mod macos {
     use objc2_web_kit::WKWebView;
     use url::Url;
 
-    use crate::{alert, webkit};
+    use crate::alert;
 
-    /// They could mount a disk or a folder of somebody else.
-    const REFUSED: [&str; 4] = ["afp", "disk", "disks", "smb"];
+    /// It takes links that mount a folder of somebody else, such as `smb:`,
+    /// `afp:` and `ftp:`.
+    const FINDER: &str = "/System/Library/CoreServices/Finder.app";
 
     /// How long a page has no say after the user has refused it.
     const PAUSE: Duration = Duration::from_secs(60);
@@ -60,14 +51,14 @@ mod macos {
         static REFUSED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     }
 
-    /// The page in `view` goes to `url`, which is for another app. Ask the user
-    /// whether to open it there. `clicked` says whether the user has done
+    /// `site`, which is in `view`, goes to `url`, which is for another app. Ask
+    /// the user whether to open it there. `clicked` says whether the user has done
     /// something for it; a page may also do it by itself, as those that start a
     /// meeting do.
-    pub(crate) fn offer(view: &WKWebView, url: &Url, clicked: bool) {
+    pub(crate) fn offer(view: &WKWebView, site: &str, url: &Url, clicked: bool) {
         let refused = REFUSED_AT.get().is_some_and(|at| at.elapsed() < PAUSE);
-        if REFUSED.contains(&url.scheme()) || ASKING.get() || (refused && !clicked) {
-            tracing::warn!(target: "hook", "[external] not opened: a {}: link", url.scheme());
+        if ASKING.get() || (refused && !clicked) {
+            tracing::debug!(target: "hook", "[external] not asked: a {}: link", url.scheme());
             return;
         }
         let (Some(window), Some(link)) = (
@@ -88,6 +79,10 @@ mod macos {
             }
             return;
         };
+        if app.to_string() == FINDER {
+            tracing::warn!(target: "hook", "[external] refused: a {}: link", url.scheme());
+            return;
+        }
         let app = NSFileManager::defaultManager().displayNameAtPath(&app);
         let app = app.to_string();
         let app = app.strip_suffix(".app").unwrap_or(&app).to_owned();
@@ -97,9 +92,8 @@ mod macos {
             open(&link, &app);
             return;
         }
-        let page = Url::parse(&webkit::address(view)).ok();
         let title = format!("Open this link in {app}?");
-        let message = question(page.as_ref().and_then(Url::host_str), url);
+        let message = question(site, url);
         let buttons = ["Open", "Cancel"];
         let alert = if clicked {
             alert::new(view.mtm(), &title, &message, &buttons)
@@ -127,14 +121,13 @@ mod macos {
     }
 
     /// Who asks, and for what.
-    fn question(site: Option<&str>, url: &Url) -> String {
+    fn question(site: &str, url: &Url) -> String {
         const MAX_CHARS: usize = 200;
         let url = url.as_str();
         let (shown, more) = match url.char_indices().nth(MAX_CHARS) {
             Some((end, _)) => (&url[..end], "\u{2026}"),
             None => (url, ""),
         };
-        let site = site.unwrap_or("The page");
         format!("{site} wants to open:\n{shown}{more}")
     }
 
@@ -146,12 +139,12 @@ mod macos {
         fn the_question_names_the_site_and_a_short_link() {
             let url = Url::parse("zoommtg://example.com/join?confno=1").expect("a URL");
             assert_eq!(
-                question(Some("example.com"), &url),
+                question("example.com", &url),
                 "example.com wants to open:\nzoommtg://example.com/join?confno=1"
             );
             let url = Url::parse(&format!("foo:{}", "é".repeat(300))).expect("a URL");
-            let question = question(None, &url);
-            assert!(question.starts_with("The page wants to open:\nfoo:"));
+            let question = question("This page", &url);
+            assert!(question.starts_with("This page wants to open:\nfoo:"));
             assert!(question.ends_with('\u{2026}') && question.chars().count() < 260);
         }
     }

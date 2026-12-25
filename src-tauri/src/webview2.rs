@@ -3,9 +3,18 @@
 use tauri::webview::PlatformWebview;
 use tauri::{Manager, WebviewWindow};
 use tracing::warn;
-use webview2_com::WindowCloseRequestedEventHandler;
-use windows::core::Result;
+use url::Url;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2, ICoreWebView2FrameInfo2,
+    ICoreWebView2NewWindowRequestedEventArgs as NewWindowArgs,
+    ICoreWebView2NewWindowRequestedEventArgs3, COREWEBVIEW2_FRAME_KIND,
+    COREWEBVIEW2_FRAME_KIND_MAIN_FRAME,
+};
+use webview2_com::{take_pwstr, NewWindowRequestedEventHandler, WindowCloseRequestedEventHandler};
+use windows::core::{Interface, Result, HSTRING, PWSTR};
 use windows::Win32::Foundation::RECT;
+
+use crate::external;
 
 /// Close `window` when its page calls `window.close()`. wry only takes the web
 /// view out of it, and an empty window would stay.
@@ -28,6 +37,50 @@ pub(crate) fn close_with_page(window: &WebviewWindow) {
         unsafe {
             let core = view.controller().CoreWebView2()?;
             core.add_WindowCloseRequested(&handler, &mut token)
+        }
+    });
+}
+
+/// Let the page of `window` follow a link for another app, such as `mailto:`,
+/// although it wants a new window for it: Pouch opens none. WebView2 then asks
+/// the user in the name of the page, so a frame, which may be from another site,
+/// does not get that.
+pub(crate) fn follow_links_to_apps(window: &WebviewWindow) {
+    /// # Safety
+    ///
+    /// Only on the UI thread.
+    unsafe fn follow(view: &ICoreWebView2, args: &NewWindowArgs) -> Result<()> {
+        let mut url = PWSTR::null();
+        args.Uri(&mut url)?;
+        let url = Url::parse(&take_pwstr(url));
+        let Some(url) = url.ok().filter(external::is_for_an_app) else {
+            return Ok(());
+        };
+        let args: ICoreWebView2NewWindowRequestedEventArgs3 = args.cast()?;
+        let frame: ICoreWebView2FrameInfo2 = args.OriginalSourceFrameInfo()?.cast()?;
+        let mut kind = COREWEBVIEW2_FRAME_KIND::default();
+        frame.FrameKind(&mut kind)?;
+        if kind != COREWEBVIEW2_FRAME_KIND_MAIN_FRAME {
+            warn!(target: "hook", "[external] refused: a {}: link of a frame", url.scheme());
+            return Ok(());
+        }
+        let code = format!("location.href = {}", serde_json::json!(url.as_str()));
+        view.ExecuteScript(&HSTRING::from(code), None)
+    }
+
+    with_view(window, |view| {
+        let handler = NewWindowRequestedEventHandler::create(Box::new(|view, args| {
+            match (view, args) {
+                // SAFETY: WebView2 calls its handlers on the UI thread.
+                (Some(view), Some(args)) => unsafe { follow(&view, &args) },
+                _ => Ok(()),
+            }
+        }));
+        let mut token = 0;
+        // SAFETY: called on the UI thread with a live web view.
+        unsafe {
+            let core = view.controller().CoreWebView2()?;
+            core.add_NewWindowRequested(&handler, &mut token)
         }
     });
 }
